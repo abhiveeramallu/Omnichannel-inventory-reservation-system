@@ -2,7 +2,9 @@
 # docker compose --profile test run --rm tests     -> full pytest suite inside the network
 #
 # Replicas: http://localhost:8001 (api1) and http://localhost:8002 (api2)
-# Kill one mid-run:  docker compose kill -s SIGKILL api1   (restart: docker compose start api1)
+# Kill one mid-run:  docker compose kill -s SIGKILL api1   (restart: docker compose start api1;
+#   this also re-runs migrate and seed, which are idempotent: no-op upgrade, --if-empty skip)
+# Data lives in the named volume `pgdata`: `docker compose down` keeps it, `down -v` resets it.
 
 x-api: &api
   build: .
@@ -37,12 +39,18 @@ services:
     command: ["postgres", "-c", "max_connections=300"]
     ports: ["5433:5432"]
     volumes:
+      - pgdata:/var/lib/postgresql/data
       - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d inventory"]
+      # TCP, not the Unix socket: during first-time init the image runs a temporary
+      # server with listen_addresses='' that answers on the socket and then shuts
+      # down. A socket probe can report "healthy" in that window and let `migrate`
+      # start against a server that is about to disappear.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d inventory"]
       interval: 2s
       timeout: 3s
       retries: 30
+      start_period: 5s
 
   migrate:
     build: .
@@ -55,11 +63,11 @@ services:
 
   seed:
     build: .
+    # Baseline stays inside the container (a bind mount would leave a root-owned
+    # file on Linux hosts). Copy it out with: docker compose cp seed:/app/harness/out/baseline.json harness/out/
     command: ["python", "-m", "harness.data_generator", "--if-empty", "--baseline", "/app/harness/out/baseline.json"]
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/inventory
-    volumes:
-      - ./harness/out:/app/harness/out
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -99,3 +107,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+volumes:
+  pgdata:

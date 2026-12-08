@@ -85,19 +85,20 @@ def main() -> None:
     ap.add_argument("--if-empty", action="store_true", help="do nothing if locations already exist")
     args = ap.parse_args()
 
+    data = generate(seed=args.seed, target_units=args.target_units)  # deterministic for a given seed
+    Path(args.baseline).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.baseline).write_text(json.dumps(baseline(data), indent=1))
+
     if args.if_empty:
         engine = create_engine(args.database_url)
         with engine.connect() as conn:
             populated = conn.execute(text("SELECT EXISTS (SELECT 1 FROM locations)")).scalar()
         engine.dispose()
         if populated:
-            print("database already seeded; skipping (drop --if-empty to reset)")
+            print(f"database already seeded; skipping (drop --if-empty to reset). baseline written to {args.baseline}")
             return
 
-    data = generate(seed=args.seed, target_units=args.target_units)
     load(args.database_url, data)
-    Path(args.baseline).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.baseline).write_text(json.dumps(baseline(data), indent=1))
     sellable = sum(max(0, r["on_hand"] - r["safety_stock"]) for r in data["inventory"])
     total = sum(r["on_hand"] for r in data["inventory"])
     print(f"seeded {len(data['locations'])} locations, {len(data['skus'])} skus, "

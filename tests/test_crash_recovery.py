@@ -63,7 +63,8 @@ def test_replica_killed_mid_saga_is_finished_by_survivor(live, engine, point):
 
     with pytest.raises(httpx.HTTPError):  # the replica dies mid-request (kill -9 on itself)
         post(live.replica_url(0), "/checkout", {"reservation_id": res_id}, key=checkout_key, fault=point)
-    assert not live.alive(0)
+    # The socket closes during process teardown, a moment before the OS can reap it.
+    assert wait_for(lambda: not live.alive(0), timeout=5)
 
     # Replica 2's recovery worker notices the expired lease and finishes the saga.
     assert wait_for(lambda: scalar(engine, "SELECT status FROM orders") == "CONFIRMED"), \

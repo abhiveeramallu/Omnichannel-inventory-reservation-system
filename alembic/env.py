@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import os
+from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import create_engine
 
 from app.db.models import Base
+
+# Without this, `alembic upgrade` prints nothing and the migrate container's
+# log cannot show which revisions ran. Keep other loggers (e.g. pytest's) alive.
+if context.config.config_file_name is not None:
+    fileConfig(context.config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

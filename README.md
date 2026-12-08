@@ -5,20 +5,26 @@ Reserve → pay → allocate → confirm, for 5 warehouses + 200 stores, on **tw
 Design rationale: see [DESIGN.md](DESIGN.md).
 
 ## Quick start (Docker)
+Host ports **5433** (Postgres), **8001**, **8002** and **9100** must be free.
 ```bash
-docker compose up --build
+docker compose up --build -d
+docker compose ps          # api1, api2, payment-provider, postgres healthy; migrate and seed "Exited (0)"
 ```
-This starts Postgres → runs Alembic migrations → seeds data (once) → starts the mock payment provider (:9100) and two API replicas, **api1 on :8001** and **api2 on :8002**.
+Startup order (enforced by `depends_on`): Postgres healthy (TCP probe) → `migrate` (`alembic upgrade head`) exits 0 → `seed` exits 0 → `payment-provider` healthy → **api1 on :8001** and **api2 on :8002**, both on the same database.
 
-Full test suite inside the compose network:
+* Data is kept in the named volume `pgdata`. `docker compose down` keeps it, and the next `up` skips seeding. `docker compose down -v` resets everything.
+* To check invariants after your own traffic, copy the seed baseline out: `docker compose cp seed:/app/harness/out/baseline.json harness/out/`.
+
+Full test suite inside the compose network (uses its own `inventory_test` database):
 ```bash
-docker compose --profile test run --rm tests
+docker compose --profile test run --rm --build tests
 ```
 
 ## Local development (no Docker)
 Needs Python 3.11+ and a Postgres 14+ you can reach.
 ```bash
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt
+createdb -h localhost -U postgres inventory && createdb -h localhost -U postgres inventory_test
 export DATABASE_URL=postgresql+psycopg://postgres@localhost:5432/inventory      # adjust
 export TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost:5432/inventory_test
 .venv/bin/alembic upgrade head
@@ -63,19 +69,29 @@ curl -s localhost:8001/orders/<order_id>/events
 | `allocation_benchmark.py` | split-shipment test set: optimiser vs greedy baseline |
 | `cluster.py` | launches provider + two replicas as local processes (used by the tests and `--local`) |
 
+The harness runs on the host, so it needs the venv from "Local development" (`pip install -r requirements.txt`).
+**`crash_simulation` truncates and reseeds the database it points at.** It takes ~7 minutes, because it waits for the real 5-minute hold TTL.
 ```bash
-# Against docker compose (from the host):
+# Against docker compose (run from the repo root, with the stack up):
 export DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5433/inventory
-python -m harness.crash_simulation --kill-cmd "docker compose kill -s SIGKILL api1" \
-                                   --restart-cmd "docker compose start api1"
-# Fully local, no Docker (spawns everything; use --ttl 20 for a fast run):
-python -m harness.crash_simulation --local
-python -m harness.allocation_benchmark --orders 1000
+.venv/bin/python -m harness.crash_simulation --kill-cmd "docker compose kill -s SIGKILL api1" \
+                                             --restart-cmd "docker compose start api1"
+# Fully local, no Docker (spawns provider + replicas itself; --ttl 20 for a ~1 minute run):
+.venv/bin/python -m harness.crash_simulation --local
+.venv/bin/python -m harness.allocation_benchmark --orders 1000
 ```
 
 Invariants checked for every (SKU, node): **I1** sold + reserved + available = initial (sold comes from the allocations ledger) · **I2** reserved counter = live holds · **I3** online sales never touch safety stock · **I4** nothing negative · **I5** every confirmed order's allocations equal its holds · **I6** approved payments at the provider = confirmed orders, to the cent · **I7** (after settling) no unfinished sagas and 0 reserved.
 
-## Verified results (run locally on this machine)
+## Verified results
+Docker (Colima, Docker Engine 29, linux/arm64, macOS host), from a clean `docker compose down -v`:
+* `docker compose up --build -d`: all services come up in order. `migrate` logs `Running upgrade -> 0001`. `seed` loads 205 locations / 50 SKUs / 1,181 sellable units. Both replicas become healthy, reach `payment-provider:9100`, and hold connections to the same database (a reservation made on api1 is read and checked out on api2).
+* Seed-once: re-running `up` and `down` + `up` both log `database already seeded; skipping`, and data survives.
+* `docker compose --profile test run --rm tests`: **48 passed**, three consecutive runs.
+* Crash simulation against the stack (`harness/out/docker_crash_run.log`): 5,000 shoppers, `docker compose kill -s SIGKILL api1` at t+4 s, `docker compose start api1` 10 s later. 817 client failovers. 624 confirmed / 139 declined, 624 approved payments matching to the cent. 23 payment timeouts were all reconciled. 8 sagas were finished by the other replica. 500 replayed keys: 0 mismatches, 0 new orders. Reserved stock reached 0 after 296 s. **I1–I7 hold.**
+* Note: `docker compose start api1` also re-runs its dependencies `migrate` and `seed`. Both are idempotent (no-op migration; `--if-empty` seed skip), so data is untouched.
+
+Without Docker (local Postgres 16 + uvicorn processes):
 * **Test suite:** 48 tests passed, including the 10 required scenarios (map below).
 * **Mutation check:** removing the `available >= qty` guard from the reservation UPDATE makes 3 concurrency tests fail. They do detect oversell.
 * **Allocation benchmark (1,000 orders):** greedy split rate 92.3% vs optimiser 7.5%; average shipments 2.96 → 1.07; never worse than greedy; p99 1.1 ms.
@@ -101,7 +117,8 @@ Invariants checked for every (SKU, node): **I1** sold + reserved + available = i
 | 10 | no leaked reservations | `test_crash_recovery.py::test_kill9_during_checkout_burst_leaks_nothing`, `test_expiry.py::test_two_replica_sweepers…` |
 
 ## Known limitations
-* Docker Compose files were written but **not executed on the authoring machine** (no Docker installed there). Everything else ran against local Postgres 16 with real uvicorn processes.
+* Docker was verified with Colima (Docker Engine 29, linux/arm64) on macOS only. Docker Desktop and Linux/amd64 hosts were not tested.
+* Compose builds the same image once per service (6 tags). They share layers, so it costs about 335 MB once, but every `--build` repeats the work.
 * A plan is chosen at reserve time and not re-optimised at checkout.
 * Hot SKUs: contention shows up as retries (bounded, then 503 `INVENTORY_CONTENDED`). No sharded counters.
 * Leases are not heartbeated, so they must be much longer than any single operation (they are: 10 s vs milliseconds).
