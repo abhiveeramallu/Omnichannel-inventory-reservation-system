@@ -1,0 +1,116 @@
+# Omnichannel Inventory Reservation & Allocation (Aptos P1)
+
+Reserve → pay → allocate → confirm, for 5 warehouses + 200 stores, on **two replicas of one Postgres**, with zero oversell, payment-timeout reconciliation, idempotency keys, crash recovery after `kill -9`, and a branch-and-bound fulfilment optimiser.
+
+Design rationale: see [DESIGN.md](DESIGN.md).
+
+## Quick start (Docker)
+```bash
+docker compose up --build
+```
+This starts Postgres → runs Alembic migrations → seeds data (once) → starts the mock payment provider (:9100) and two API replicas, **api1 on :8001** and **api2 on :8002**.
+
+Full test suite inside the compose network:
+```bash
+docker compose --profile test run --rm tests
+```
+
+## Local development (no Docker)
+Needs Python 3.11+ and a Postgres 14+ you can reach.
+```bash
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt
+export DATABASE_URL=postgresql+psycopg://postgres@localhost:5432/inventory      # adjust
+export TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost:5432/inventory_test
+.venv/bin/alembic upgrade head
+.venv/bin/python -m harness.data_generator
+.venv/bin/pytest                         # ~30 s; spawns real replica processes for the crash tests
+```
+
+## API
+Every write requires an `Idempotency-Key` header. A replay returns the stored status and body (byte-identical) with `Idempotent-Replayed: true`.
+
+| method | path | result |
+|---|---|---|
+| POST | `/reservations` | 201 reservation (5-min hold) · 409 `OUT_OF_STOCK` · 400 unknown SKU |
+| GET | `/reservations/{id}` | reservation, holds, and `allocation` (why these nodes; greedy baseline for comparison) |
+| POST | `/checkout` | 201 `CONFIRMED` · 402 `PAYMENT_DECLINED` · 202 `PAYMENT_UNKNOWN` (being reconciled) · 409 expired/not active |
+| GET | `/orders/{id}` | order status, payment status, shipments |
+| GET | `/orders/{id}/events` | the persisted saga log (which replica did each step, and why) |
+| GET | `/inventory/{sku}` | per-node on_hand, reserved, safety_stock, available, available_online |
+| PUT | `/inventory/{sku}/{location}` | set on_hand / safety_stock (admin) |
+| GET | `/locations` | nodes and coordinates |
+
+```bash
+curl -s -X POST localhost:8001/reservations -H 'Idempotency-Key: cart-1' -H 'Content-Type: application/json' \
+  -d '{"customer_id":"c1","ship_to":{"x":420,"y":510},"lines":[{"sku_id":"SKU-001","qty":1},{"sku_id":"SKU-002","qty":1}]}'
+# -> {"reservation_id":"…","status":"ACTIVE","expires_at":"…","holds":[…],"allocation":{"shipments":1,…,"greedy_baseline":{…}}}
+
+curl -s -X POST localhost:8002/checkout -H 'Idempotency-Key: chk-1' -H 'Content-Type: application/json' \
+  -d '{"reservation_id":"<id from above>"}'
+# -> 201 {"status":"CONFIRMED","payment_status":"APPROVED","shipments":[…]}   (or 402 / 202)
+
+curl -s localhost:8001/orders/<order_id>/events
+```
+
+## Harness (`harness/`, separate from the app)
+| file | purpose |
+|---|---|
+| `data_generator.py` | 205 locations, 50 SKUs, ~1,200 sellable units; writes `harness/out/baseline.json` |
+| `mock_payment_provider.py` | separate HTTP service: 80% approve / 15% decline / 5% timeout (half charged, half lost); idempotent; `/void`; `/_ledger` |
+| `load_generator.py` | N concurrent shoppers over both replicas; client failover with the same key; replays 500 keys |
+| `invariant_checker.py` | I1–I7 (see below); exits 1 on any violation |
+| `crash_simulation.py` | the whole Definition-of-Done run, including `kill -9` of a replica mid-run |
+| `allocation_benchmark.py` | split-shipment test set: optimiser vs greedy baseline |
+| `cluster.py` | launches provider + two replicas as local processes (used by the tests and `--local`) |
+
+```bash
+# Against docker compose (from the host):
+export DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5433/inventory
+python -m harness.crash_simulation --kill-cmd "docker compose kill -s SIGKILL api1" \
+                                   --restart-cmd "docker compose start api1"
+# Fully local, no Docker (spawns everything; use --ttl 20 for a fast run):
+python -m harness.crash_simulation --local
+python -m harness.allocation_benchmark --orders 1000
+```
+
+Invariants checked for every (SKU, node): **I1** sold + reserved + available = initial (sold comes from the allocations ledger) · **I2** reserved counter = live holds · **I3** online sales never touch safety stock · **I4** nothing negative · **I5** every confirmed order's allocations equal its holds · **I6** approved payments at the provider = confirmed orders, to the cent · **I7** (after settling) no unfinished sagas and 0 reserved.
+
+## Verified results (run locally on this machine)
+* **Test suite:** 48 tests passed, including the 10 required scenarios (map below).
+* **Mutation check:** removing the `available >= qty` guard from the reservation UPDATE makes 3 concurrency tests fail. They do detect oversell.
+* **Allocation benchmark (1,000 orders):** greedy split rate 92.3% vs optimiser 7.5%; average shipments 2.96 → 1.07; never worse than greedy; p99 1.1 ms.
+* **Crash simulation, 5,000 shoppers, real 5-minute TTL, replica 1 SIGKILLed at t+4 s and restarted 10 s later** (`harness/out/full_run_ttl300.log`):
+  * 586 confirmed inline, 108 declined, 39 `PAYMENT_UNKNOWN` (all reconciled), 4,229 `OUT_OF_STOCK`, 38 abandoned carts; 516 client failovers after the kill.
+  * Final state: 613 confirmed / 120 declined orders; 613 approved payments, matching the confirmed orders to the cent.
+  * 500 replayed idempotency keys: 0 mismatches, 0 new orders, 0 new reservations.
+  * Reserved stock reached 0 after 301 s, without any API call. I1–I7 all hold; no safety stock consumed.
+  * Latency under this overload (200 concurrent clients, one replica dead for 10 s): reserve p50 551 ms / p95 4.0 s. It's a correctness harness, not a tuned benchmark.
+
+### Required scenarios → tests
+| # | scenario | test |
+|---|---|---|
+| 1 | two customers, last unit | `test_reservations.py::test_last_unit_race_across_two_replicas`, `test_crash_recovery.py::test_last_unit_race_over_http_on_two_replicas` |
+| 2 | expiry after 5 min | `test_expiry.py::test_reservation_expires_after_five_minutes_without_api_call` (+ real-clock variant) |
+| 3 | decline + rollback | `test_checkout_saga.py::test_decline_releases_reservation_and_restores_stock` |
+| 4 | timeout + reconciliation | `test_checkout_saga.py::test_timeout_when_card_was_charged…`, `…request_was_lost_voids…`, `…unreachable_provider…` |
+| 5 | duplicate checkout | `test_idempotency.py::test_duplicate_checkout_same_key…`, `…different_keys_one_order` |
+| 6 | concurrent same key | `test_idempotency.py::test_concurrent_checkouts_same_key…`, `…reservations_same_key…`, `…stale_owner_is_fenced_off…` |
+| 7 | allocation vs greedy | `test_allocation.py` (worked example, brute-force optimality, harness set strictly better) |
+| 8 | replica crash in checkout | `test_crash_recovery.py::test_replica_killed_mid_saga_is_finished_by_survivor[4 kill points]` |
+| 9 | safety stock | `test_reservations.py::test_safety_stock_forces_other_node`, `…never_consumed_under_concurrency` |
+| 10 | no leaked reservations | `test_crash_recovery.py::test_kill9_during_checkout_burst_leaks_nothing`, `test_expiry.py::test_two_replica_sweepers…` |
+
+## Known limitations
+* Docker Compose files were written but **not executed on the authoring machine** (no Docker installed there). Everything else ran against local Postgres 16 with real uvicorn processes.
+* A plan is chosen at reserve time and not re-optimised at checkout.
+* Hot SKUs: contention shows up as retries (bounded, then 503 `INVENTORY_CONTENDED`). No sharded counters.
+* Leases are not heartbeated, so they must be much longer than any single operation (they are: 10 s vs milliseconds).
+* No auth, no refunds/cancellation, no idempotency-key cleanup, Euclidean distance.
+* Clients must poll `GET /orders/{id}` after a 202 `PAYMENT_UNKNOWN`. There is no webhook.
+
+## With another week
+1. Hot-SKU handling: split a hot SKU's sellable stock into N sub-rows (sharded counters) and measure the throughput gain with the load generator.
+2. Re-optimise at checkout if a strictly better plan exists (swap holds in one transaction).
+3. Outbox table + relay to publish order events; metrics (saga age, reconcile backlog, retry rate).
+4. Heartbeated leases; idempotency-key TTL and archival.
+5. Nginx/Envoy in front of the replicas with health-based routing.

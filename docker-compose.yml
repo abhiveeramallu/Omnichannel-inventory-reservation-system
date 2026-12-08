@@ -1,0 +1,101 @@
+# docker compose up --build        -> postgres, migrations, seed data, payment provider, 2 API replicas
+# docker compose --profile test run --rm tests     -> full pytest suite inside the network
+#
+# Replicas: http://localhost:8001 (api1) and http://localhost:8002 (api2)
+# Kill one mid-run:  docker compose kill -s SIGKILL api1   (restart: docker compose start api1)
+
+x-api: &api
+  build: .
+  environment: &api-env
+    DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/inventory
+    PAYMENT_PROVIDER_URL: http://payment-provider:9100
+    RESERVATION_TTL_SECONDS: "300"
+    PAYMENT_TIMEOUT_SECONDS: "1.0"
+    SAGA_LEASE_SECONDS: "10"
+    IDEMPOTENCY_LEASE_SECONDS: "10"
+    WORKER_INTERVAL_SECONDS: "0.5"
+    DB_POOL_SIZE: "20"
+    DB_MAX_OVERFLOW: "20"
+  depends_on:
+    seed:
+      condition: service_completed_successfully
+    payment-provider:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+  restart: "no"   # so a kill -9 stays dead until the harness restarts it
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: inventory
+    command: ["postgres", "-c", "max_connections=300"]
+    ports: ["5433:5432"]
+    volumes:
+      - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d inventory"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/inventory
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  seed:
+    build: .
+    command: ["python", "-m", "harness.data_generator", "--if-empty", "--baseline", "/app/harness/out/baseline.json"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/inventory
+    volumes:
+      - ./harness/out:/app/harness/out
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  payment-provider:
+    build: .
+    command: ["uvicorn", "harness.mock_payment_provider:app", "--host", "0.0.0.0", "--port", "9100"]
+    environment:
+      PAYMENT_TIMEOUT_DELAY: "3.0"
+    ports: ["9100:9100"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9100/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  api1:
+    <<: *api
+    environment:
+      <<: *api-env
+      REPLICA_ID: api1
+    ports: ["8001:8000"]
+
+  api2:
+    <<: *api
+    environment:
+      <<: *api-env
+      REPLICA_ID: api2
+    ports: ["8002:8000"]
+
+  tests:
+    build: .
+    profiles: ["test"]
+    command: ["pytest"]
+    environment:
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/inventory_test
+    depends_on:
+      postgres:
+        condition: service_healthy
