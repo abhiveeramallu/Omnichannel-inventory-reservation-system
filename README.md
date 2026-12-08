@@ -4,7 +4,7 @@ Reserve → pay → allocate → confirm, for 5 warehouses + 200 stores, on **tw
 
 It ships as a full-stack application: a **customer storefront** and an **operations console** (React + TypeScript) on top of the REST API.
 
-* Design rationale: [DESIGN.md](DESIGN.md)
+* Design doc (2 pages): [DESIGN.md](DESIGN.md), also as [DESIGN.pdf](DESIGN.pdf); long form with the allocation algorithm and all trade-offs: [docs/DESIGN_DETAILS.md](docs/DESIGN_DETAILS.md)
 * REST API reference: [docs/API.md](docs/API.md) (also `/docs` on each replica)
 * How the web application was planned: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 
@@ -309,7 +309,7 @@ Invariants checked for every (SKU, node): **I1** sold + reserved + available = i
 | DoD: 500 replayed keys | Done | 0 mismatches, 0 new orders / reservations |
 | DoD: kill a replica mid-run, reserved = 0 within 6 min | Done | 296–301 s after the run |
 | DoD: split rate below greedy | Done | see L2 |
-| Design doc (assumptions, components, data model, consistency, failures, left out) | Done | [DESIGN.md](DESIGN.md) |
+| Design doc, 1–2 pages (assumptions, components, data model, consistency, failures, left out) | Done | [DESIGN.md](DESIGN.md) / [DESIGN.pdf](DESIGN.pdf), 2 A4 pages |
 | Tests on the hard core | Done | 88 backend tests (10 required scenarios mapped below), 45 frontend tests, live e2e |
 | `docker compose up` starts everything | Done | migrate → seed → provider → api1/api2 → web |
 | Harness kept separate | Done | `harness/` (not imported by `app/`) |
