@@ -4,3 +4,4 @@ __pycache__/
 *.log
 harness/out/baseline.json
 harness/out/local/
+.claude/

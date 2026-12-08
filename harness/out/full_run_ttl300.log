@@ -1,0 +1,35 @@
+seeded; 1181 units sellable online
+local cluster up, logs in /var/folders/jw/j9qxt82s7gjbptlct0bc6gnm0000gn/T/harness-logs-6ad5g76b
+
+*** t+4s: kill -9 replica 1 ***
+*** restarting replica 1 ***
+
+5000 shoppers in 32.8s (152/s), client failovers after connection errors: 516
+  OUT_OF_STOCK               4229
+  CONFIRMED                  586
+  PAYMENT_DECLINED           108
+  PAYMENT_UNKNOWN            39
+  ABANDONED_CART             38
+  latency reserve   p50 551 ms  p95 3999 ms  p99 5909 ms  (n=5000)
+  latency checkout  p50 1262 ms  p95 5905 ms  p99 7153 ms  (n=733)
+
+idempotency replay: 500 keys, 0 mismatching responses, 0 new orders, 0 new reservations
+invariants right after load (holds still live): OK
+
+waiting for sagas to finish and abandoned holds to expire (up to 420s)...
+settled after 301s: reserved=0 unfinished_sagas=0
+{
+  "rows_checked": 281,
+  "initial_units": 1366,
+  "sold_units": 1072,
+  "reserved_units": 0,
+  "orders_by_status": {
+    "PAYMENT_DECLINED": 120,
+    "CONFIRMED": 613
+  },
+  "approved_payments": 613,
+  "revenue_cents": 5428800
+}
+
+RESULT: PASS - all invariants hold
+exit=0

@@ -1,0 +1,57 @@
+seeded; 1181 units sellable online
+
+*** t+4s: kill -9 replica 1 ***
+ Container aptos-api1-1 Killing 
+ Container aptos-api1-1 Killed 
+*** restarting replica 1 ***
+ Container aptos-postgres-1 Waiting 
+ Container aptos-postgres-1 Healthy 
+ Container aptos-migrate-1 Starting 
+ Container aptos-migrate-1 Started 
+ Container aptos-migrate-1 Waiting 
+ Container aptos-migrate-1 Exited 
+ Container aptos-seed-1 Starting 
+ Container aptos-seed-1 Started 
+ Container aptos-payment-provider-1 Waiting 
+ Container aptos-seed-1 Waiting 
+ Container aptos-payment-provider-1 Healthy 
+ Container aptos-seed-1 Exited 
+ Container aptos-api1-1 Starting 
+ Container aptos-api1-1 Started 
+
+5000 shoppers in 45.6s (110/s), client failovers after connection errors: 817
+  OUT_OF_STOCK               4199
+  CONFIRMED                  613
+  PAYMENT_DECLINED           128
+  ABANDONED_CART             38
+  PAYMENT_UNKNOWN            22
+  latency reserve   p50 1324 ms  p95 4246 ms  p99 6533 ms  (n=5000)
+  latency checkout  p50 1954 ms  p95 4987 ms  p99 8006 ms  (n=763)
+
+idempotency replay: 500 keys, 0 mismatching responses, 0 new orders, 0 new reservations
+invariants right after load (holds still live): OK
+
+waiting for sagas to finish and abandoned holds to expire (up to 420s)...
+settled after 296s: reserved=0 unfinished_sagas=0
+{
+  "rows_checked": 281,
+  "initial_units": 1366,
+  "sold_units": 1087,
+  "reserved_units": 0,
+  "orders_by_status": {
+    "PAYMENT_DECLINED": 139,
+    "CONFIRMED": 624
+  },
+  "approved_payments": 624,
+  "revenue_cents": 5552950
+}
+
+RESULT: PASS - all invariants hold
+exit=0
+api1 Up 5 minutes (healthy)
+api2 Up 5 minutes (healthy)
+migrate Exited (0) 5 minutes ago
+payment-provider Up 5 minutes (healthy)
+postgres Up 9 minutes (healthy)
+seed Exited (0) 5 minutes ago
+api1 RestartCount=0 StartedAt=2026-12-08T10:44:41.194146354Z LastExit=0
