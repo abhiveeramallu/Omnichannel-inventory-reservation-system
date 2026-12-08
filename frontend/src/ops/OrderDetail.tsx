@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { api, newKey } from "../api";
+import { newKey } from "../api/client";
+import { checkout, getOrder, getOrderEvents, getReservation } from "../api/services";
 import { useData } from "../data";
 import { km, money, time, TERMINAL_ORDER } from "../format";
-import { usePoll } from "../hooks";
-import type { ApiError, Order, OrderEvent, Reservation } from "../types";
-import { NetworkMap, type MapHighlight } from "./NetworkMap";
-import { Badge, Button, Card, Copy, Empty, ErrorBox, HttpBadge, KV } from "./ui";
+import { useApi } from "../hooks";
+import type { Order } from "../types";
+import { NetworkMap, type MapHighlight } from "../components/NetworkMap";
+import { StatusSteps } from "../components/StatusSteps";
+import { Badge, Button, Card, Copy, Empty, ErrorBox, HttpBadge, KV, TechDetails } from "../components/ui";
 
 const EXPLAIN: Record<string, string> = {
   PAYMENT_PENDING: "Order created; stock is held while the card is charged.",
@@ -16,36 +18,29 @@ const EXPLAIN: Record<string, string> = {
   PAYMENT_DECLINED: "No money was taken; the held units were released back to stock.",
 };
 
-export function OrderView({ id }: { id: string }) {
+/** Operator view of one order: saga state, fulfilment and the persisted event log. */
+export function OrderDetail({ id }: { id: string }) {
   const { locations } = useData();
   const [dup, setDup] = useState<{ status: number; sameOrder: boolean; replica: string | null } | null>(null);
   const [dupBusy, setDupBusy] = useState(false);
 
-  const order = usePoll(async () => {
-    const r = await api<Order | ApiError>("GET", `/orders/${id}`, { quiet: true });
-    return r;
-  }, 1500, [id]);
-  const o = order.data?.ok ? (order.data.body as Order) : null;
+  const order = useApi(() => getOrder(id, { quiet: true }), [id],
+    { pollMs: 1500, stopWhen: (x: Order) => TERMINAL_ORDER.has(x.status) });
+  const o = order.data;
   const terminal = o ? TERMINAL_ORDER.has(o.status) : false;
+  // Restarts (and refetches once) when the saga finishes.
+  const events = useApi(() => getOrderEvents(id, { quiet: true }), [id, terminal], { pollMs: terminal ? undefined : 1500 });
+  const reservation = useApi(() => getReservation(o!.reservation_id, { quiet: true }), [o?.reservation_id, terminal],
+    { enabled: !!o });
 
-  const events = usePoll(async () => {
-    const r = await api<OrderEvent[]>("GET", `/orders/${id}/events`, { quiet: true });
-    return r.ok ? r.body : [];
-  }, terminal ? 10000 : 1500, [id, terminal]);  // restarts (and refetches) when the saga finishes
-
-  const reservation = usePoll(async () => {
-    if (!o) return null;
-    const r = await api<Reservation>("GET", `/reservations/${o.reservation_id}`, { quiet: true });
-    return r.ok ? r.body : null;
-  }, 5000, [o?.reservation_id]);
-
-  if (order.data && !order.data.ok) return <ErrorBox status={order.data.status} body={order.data.body} />;
+  if (!o && order.error) return <ErrorBox status={order.error.status} body={order.error} />;
   if (!o) return <Empty>Loading order…</Empty>;
 
   const duplicate = async () => {
     setDupBusy(true);
-    const r = await api<Order>("POST", "/checkout", { body: { reservation_id: o.reservation_id }, key: newKey("dup") });
-    setDup({ status: r.status, sameOrder: r.body?.order_id === o.order_id, replica: r.servedBy });
+    const r = await checkout(o.reservation_id, newKey("dup"));
+    const body = r.raw as Partial<Order> | null;
+    setDup({ status: r.status, sameOrder: body?.order_id === o.order_id, replica: r.servedBy });
     setDupBusy(false);
   };
 
@@ -63,10 +58,11 @@ export function OrderView({ id }: { id: string }) {
       <div className="stack">
         <Card title={<>Order <Badge value={o.status} /></>}
           actions={!terminal ? <span className="live"><i /> live — updating</span> : null}>
+          <StatusSteps status={o.status} />
           <p className="explain">{EXPLAIN[o.status]}</p>
           <KV items={[
             ["Order id", <Copy text={o.order_id} />],
-            ["Reservation", <a href={`#/reservations/${o.reservation_id}`}>{o.reservation_id}</a>],
+            ["Reservation", <a href={`#/ops/reservations/${o.reservation_id}`}>{o.reservation_id}</a>],
             ["Customer", o.customer_id],
             ["Amount", money(o.amount_cents)],
             ["Payment", <Badge value={o.payment_status} />],
@@ -110,7 +106,7 @@ export function OrderView({ id }: { id: string }) {
                     <div><Badge value={e.to} /> <span className="muted small">from {e.from ?? "—"}</span></div>
                     <div className="small">
                       <span className="mono">{time(e.at)}</span> · by <strong>{e.actor}</strong>
-                      {e.detail && <span className="muted"> · {Object.entries(e.detail).map(([k, v]) => `${k}: ${String(v)}`).join(", ")}</span>}
+                      {e.detail && <TechDetails summary="detail"><pre className="json small">{JSON.stringify(e.detail, null, 2)}</pre></TechDetails>}
                     </div>
                   </div>
                 </li>
@@ -119,7 +115,7 @@ export function OrderView({ id }: { id: string }) {
           )}
         </Card>
       </div>
-      <Card title={o.shipments.length ? "Where it ships from" : "Held stock"}>
+      <Card title={o.shipments.length ? "Where it ships from" : o.status === "PAYMENT_DECLINED" ? "Released holds" : "Held stock"}>
         <NetworkMap locations={locations} highlights={highlights} shipTo={res ? res.ship_to : null} height={460} />
       </Card>
     </div>

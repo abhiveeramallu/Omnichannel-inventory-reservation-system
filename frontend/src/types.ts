@@ -51,6 +51,17 @@ export interface AllocationExplanation {
   greedy_baseline: { shipments: number; total_distance_km: number; nodes: string[] } | null;
 }
 
+export interface CartLine {
+  sku_id: string;
+  qty: number;
+}
+
+export interface ReservationRequest {
+  customer_id: string;
+  ship_to: { x: number; y: number };
+  lines: CartLine[];
+}
+
 export interface Reservation {
   reservation_id: string;
   status: string;
@@ -105,6 +116,7 @@ export interface Stats {
   inventory: { on_hand: number; reserved: number; safety_stock: number; available_online: number };
   orders_by_status: Record<string, number>;
   reservations_by_status: Record<string, number>;
+  payments_by_status: Record<string, number>;
   confirmed_revenue_cents: number;
 }
 
@@ -113,6 +125,9 @@ export interface ApiError {
   message: string;
   details?: Record<string, unknown>;
 }
+
+/** details of a 409 OUT_OF_STOCK */
+export type Shortfall = Record<string, { requested: number; available: number }>;
 
 export type PaymentOutcome = "APPROVE" | "DECLINE" | "TIMEOUT_CHARGED" | "TIMEOUT_LOST";
 

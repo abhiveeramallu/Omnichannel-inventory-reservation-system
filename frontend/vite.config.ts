@@ -37,5 +37,10 @@ export default defineConfig({
       "/pay": route("/pay", PAY),
     },
   },
-  test: { environment: "node" },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["src/test/setup.ts"],
+    // The live end-to-end test needs running replicas; it only runs via `npm run test:e2e`.
+    exclude: process.env.E2E ? ["**/node_modules/**"] : ["**/node_modules/**", "**/*.e2e.test.ts"],
+  },
 });

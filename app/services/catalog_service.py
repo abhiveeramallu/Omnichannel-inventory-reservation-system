@@ -32,18 +32,19 @@ def list_skus(session: Session) -> list[dict]:
     ]
 
 
-def recent_reservations(session: Session, limit: int) -> list[dict]:
+def recent_reservations(session: Session, limit: int, customer_id: str | None = None,
+                        status: str | None = None) -> list[dict]:
     units = (
         select(ReservationLine.reservation_id, func.sum(ReservationLine.qty).label("units"))
         .group_by(ReservationLine.reservation_id)
         .subquery()
     )
-    rows = session.execute(
-        select(Reservation, func.coalesce(units.c.units, 0))
-        .outerjoin(units, units.c.reservation_id == Reservation.id)
-        .order_by(Reservation.created_at.desc(), Reservation.id)
-        .limit(limit)
-    ).all()
+    q = select(Reservation, func.coalesce(units.c.units, 0)).outerjoin(units, units.c.reservation_id == Reservation.id)
+    if customer_id is not None:
+        q = q.where(Reservation.customer_id == customer_id)
+    if status is not None:
+        q = q.where(Reservation.status == status)
+    rows = session.execute(q.order_by(Reservation.created_at.desc(), Reservation.id).limit(limit)).all()
     return [
         {"reservation_id": str(r.id), "customer_id": r.customer_id, "status": r.status, "units": int(u),
          "shipments": (r.allocation_plan or {}).get("shipments"),
@@ -52,12 +53,18 @@ def recent_reservations(session: Session, limit: int) -> list[dict]:
     ]
 
 
-def recent_orders(session: Session, limit: int) -> list[dict]:
+def recent_orders(session: Session, limit: int, customer_id: str | None = None,
+                  status: str | None = None) -> list[dict]:
+    q = select(Order)
+    if customer_id is not None:
+        q = q.where(Order.customer_id == customer_id)
+    if status is not None:
+        q = q.where(Order.status == status)
     return [
         {"order_id": str(o.id), "reservation_id": str(o.reservation_id), "customer_id": o.customer_id,
          "status": o.status, "payment_status": o.payment_status, "amount_cents": o.amount_cents,
          "created_at": o.created_at.isoformat(), "updated_at": o.updated_at.isoformat()}
-        for o in session.scalars(select(Order).order_by(Order.created_at.desc(), Order.id).limit(limit))
+        for o in session.scalars(q.order_by(Order.created_at.desc(), Order.id).limit(limit))
     ]
 
 
@@ -73,6 +80,7 @@ def stats(session: Session) -> dict:
     ).one()
     orders = dict(session.execute(select(Order.status, func.count()).group_by(Order.status)).all())
     reservations = dict(session.execute(select(Reservation.status, func.count()).group_by(Reservation.status)).all())
+    payments = dict(session.execute(select(Order.payment_status, func.count()).group_by(Order.payment_status)).all())
     revenue = session.scalar(
         select(func.coalesce(func.sum(Order.amount_cents), 0)).where(Order.status == "CONFIRMED"))
     return {
@@ -80,5 +88,6 @@ def stats(session: Session) -> dict:
                       "available_online": int(inv[3])},
         "orders_by_status": {k: int(v) for k, v in orders.items()},
         "reservations_by_status": {k: int(v) for k, v in reservations.items()},
+        "payments_by_status": {k: int(v) for k, v in payments.items()},
         "confirmed_revenue_cents": int(revenue),
     }

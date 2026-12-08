@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 
 import anyio.to_thread
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.api.routes import router
@@ -44,7 +46,13 @@ def create_app(settings: Settings | None = None, payments: PaymentProvider | Non
         workers.stop()
         container.engine.dispose()
 
-    app = FastAPI(title="Omnichannel Inventory Reservation", lifespan=lifespan)
+    app = FastAPI(
+        title="Omnichannel Inventory Reservation",
+        version="1.1.0",
+        description="Reservations, checkout saga and allocation over a shared Postgres. "
+        "Every write requires an Idempotency-Key header. Errors: {error, message, details?}.",
+        lifespan=lifespan,
+    )
     app.include_router(router)
 
     @app.middleware("http")
@@ -58,6 +66,24 @@ def create_app(settings: Settings | None = None, payments: PaymentProvider | Non
     async def domain_error(_: Request, exc: DomainError):
         headers = {"Retry-After": "1"} if isinstance(exc, IdempotencyInProgress) else None
         return JSONResponse(status_code=exc.http_status, content=exc.to_body(), headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_: Request, exc: RequestValidationError):
+        # Same envelope as domain errors, so clients parse one error shape.
+        errors = [
+            {"loc": list(e.get("loc", ())), "msg": e.get("msg"), "type": e.get("type")}
+            for e in exc.errors()
+        ]
+        first = errors[0] if errors else {"loc": [], "msg": "invalid request"}
+        where = ".".join(str(p) for p in first["loc"] if p != "body")
+        return JSONResponse(
+            status_code=422,
+            content=jsonable_encoder({
+                "error": "VALIDATION_ERROR",
+                "message": f"{where}: {first['msg']}" if where else str(first["msg"]),
+                "details": {"errors": errors},
+            }),
+        )
 
     return app
 

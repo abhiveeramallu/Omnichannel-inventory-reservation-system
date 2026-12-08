@@ -95,3 +95,56 @@ export function KV({ items }: { items: [ReactNode, ReactNode][] }) {
     </dl>
   );
 }
+
+export function Spinner({ label = "Loading…" }: { label?: string }) {
+  return <div className="loading" role="status"><span className="spinner" aria-hidden /> {label}</div>;
+}
+
+/** Loading / error / empty / content, in that order. */
+export function PageState<T>({ data, loading, error, empty, emptyText = "Nothing here yet.", loadingText, onRetry, children }: {
+  data: T | null; loading: boolean; error: { error: string; message: string; status: number } | null;
+  empty?: (d: T) => boolean; emptyText?: ReactNode; loadingText?: string; onRetry?: () => void;
+  children: (d: T) => ReactNode;
+}) {
+  if (data === null && loading) return <Spinner label={loadingText} />;
+  if (data === null && error) {
+    return (
+      <div className="alert alert-bad" role="alert">
+        <div className="alert-title"><HttpBadge status={error.status} /> <strong>{error.error}</strong></div>
+        {error.message && <div>{error.message}</div>}
+        {onRetry && <div className="row" style={{ marginTop: 8 }}><Button kind="secondary" onClick={onRetry}>Try again</Button></div>}
+      </div>
+    );
+  }
+  if (data === null) return <Spinner label={loadingText} />;
+  if (empty?.(data)) return <Empty>{emptyText}</Empty>;
+  return <>{children(data)}</>;
+}
+
+export function ConfirmDialog({ title, children, confirmLabel = "Confirm", onConfirm, onCancel, busy, danger }: {
+  title: string; children: ReactNode; confirmLabel?: string; onConfirm: () => void; onCancel: () => void;
+  busy?: boolean; danger?: boolean;
+}) {
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <h2>{title}</h2>
+        <div className="modal-body">{children}</div>
+        <div className="row modal-actions">
+          <Button kind="secondary" onClick={onCancel} disabled={busy}>Cancel</Button>
+          <Button kind={danger ? "danger" : "primary"} onClick={onConfirm} busy={busy}>{confirmLabel}</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Details an operator may want, folded away by default. */
+export function TechDetails({ summary = "Technical details", children }: { summary?: string; children: ReactNode }) {
+  return (
+    <details className="tech">
+      <summary>{summary}</summary>
+      <div className="tech-body">{children}</div>
+    </details>
+  );
+}

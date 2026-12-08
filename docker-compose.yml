@@ -2,6 +2,7 @@
 # docker compose --profile test run --rm tests     -> full pytest suite inside the network
 #
 # UI:       http://localhost:8080 (web: nginx serving frontend/, proxying to both replicas)
+#           storefront at /#/shop, operations console at /#/ops. Port in use? WEB_PORT=8081 docker compose up -d
 # Replicas: http://localhost:8001 (api1) and http://localhost:8002 (api2)
 # Kill one mid-run:  docker compose kill -s SIGKILL api1   (restart: docker compose start api1;
 #   this also re-runs migrate and seed, which are idempotent: no-op upgrade, --if-empty skip)
@@ -38,7 +39,9 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: inventory
     command: ["postgres", "-c", "max_connections=300"]
-    ports: ["5433:5432"]
+    # Loopback only: the host-side harness can reach it, other machines cannot,
+    # and the browser never talks to it (nginx proxies only the API replicas).
+    ports: ["127.0.0.1:5433:5432"]
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
@@ -101,7 +104,7 @@ services:
 
   web:
     build: ./frontend
-    ports: ["8080:80"]
+    ports: ["${WEB_PORT:-8080}:80"]
     depends_on:
       api1:
         condition: service_healthy

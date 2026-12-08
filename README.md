@@ -2,15 +2,211 @@
 
 Reserve → pay → allocate → confirm, for 5 warehouses + 200 stores, on **two replicas of one Postgres**, with zero oversell, payment-timeout reconciliation, idempotency keys, crash recovery after `kill -9`, and a branch-and-bound fulfilment optimiser.
 
-Design rationale: see [DESIGN.md](DESIGN.md).
+It ships as a full-stack application: a **customer storefront** and an **operations console** (React + TypeScript) on top of the REST API.
+
+* Design rationale: [DESIGN.md](DESIGN.md)
+* REST API reference: [docs/API.md](docs/API.md) (also `/docs` on each replica)
+* How the web application was planned: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
+
+## Architecture
+### Components and deployment (`docker compose up`)
+```mermaid
+flowchart LR
+    subgraph Browser
+        SF["Storefront<br/>#/shop"]
+        OPS["Operations console<br/>#/ops"]
+        CL["api/client.ts<br/>timeout · failover · same Idempotency-Key"]
+        SF --> CL
+        OPS --> CL
+    end
+
+    subgraph web["web · nginx :8080"]
+        STATIC["static React build"]
+        P1["/api/api1/*"]
+        P2["/api/api2/*"]
+        PP["/pay/*"]
+    end
+
+    subgraph api1["api1 · FastAPI :8001"]
+        R1["routes + IdempotencyService"]
+        S1["ReservationService<br/>AllocationEngine (B&B)<br/>CheckoutOrchestrator (saga)"]
+        W1["workers: expiry sweeper,<br/>saga recovery / reconciler"]
+        R1 --> S1
+    end
+
+    subgraph api2["api2 · FastAPI :8002 (identical)"]
+        R2["routes + IdempotencyService"]
+        S2["same services"]
+        W2["same workers"]
+        R2 --> S2
+    end
+
+    PG[("PostgreSQL 16<br/>single source of truth<br/>127.0.0.1:5433")]
+    PAY["payment-provider (mock) :9100<br/>idempotent by payment id"]
+    MIG["migrate (alembic) → seed<br/>one-shot jobs"]
+    H["harness/ (outside the app)<br/>load generator · crash sim ·<br/>invariant checker · benchmark"]
+
+    CL --> STATIC
+    CL --> P1 & P2 & PP
+    P1 --> R1
+    P2 --> R2
+    PP --> PAY
+    api1 --> PG
+    api2 --> PG
+    api1 -- "charge / status / void<br/>1 s timeout" --> PAY
+    api2 --> PAY
+    MIG --> PG
+    H -. "HTTP to both replicas;<br/>invariant SQL on Postgres" .-> api1 & api2
+```
+Both replicas are stateless and run the same code and the same background workers. They never talk to each other. All coordination goes through Postgres: conditional row updates, row locks, `SKIP LOCKED` claims and leases.
+
+### Checkout, including a payment timeout
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client (UI)
+    participant A1 as api1
+    participant A2 as api2
+    participant DB as PostgreSQL
+    participant P as Payment provider
+
+    C->>A1: POST /reservations (Idempotency-Key K1)
+    A1->>DB: claim K1 (INSERT … ON CONFLICT)
+    A1->>A1: plan nodes (branch-and-bound, ≤ 50 ms)
+    A1->>DB: UPDATE inventory SET reserved += q WHERE available ≥ q (per hold, sorted)
+    A1-->>C: 201 reservation (expires_at = now + 5 min)
+
+    C->>A1: POST /checkout (Idempotency-Key K2)
+    A1-->>C: no answer (replica killed)
+    C->>A2: same request, same K2
+    A2->>DB: K2 still IN_PROGRESS → wait for its lease to lapse, take over, resume the same saga
+    A2->>DB: order PAYMENT_PENDING, CAS payment_attempts 0 → 1
+    A2->>P: POST /payments (id = order id)
+    P--xA2: timeout
+    A2->>DB: order → PAYMENT_UNKNOWN (stock stays held)
+    A2-->>C: 202 PAYMENT_UNKNOWN
+    loop reconciler on any replica
+        A1->>P: GET /payments/{order id}
+        alt APPROVED
+            A1->>DB: PAID → ALLOCATED → CONFIRMED (holds become sales)
+        else DECLINED / no record (void tombstone written)
+            A1->>DB: PAYMENT_DECLINED, holds released
+        end
+    end
+    C->>A1: GET /orders/{id} (poll) → CONFIRMED
+```
+
+### State machines
+Reservation:
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ACTIVE: holds taken
+    ACTIVE --> EXPIRED: TTL passed, sweeper releases holds
+    ACTIVE --> CONFIRMED: checkout creates the order
+    CONFIRMED --> RELEASED: payment declined or voided
+    CONFIRMED --> CONSUMED: order allocated
+```
+Order (the saga state lives in `orders.status`):
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> PAYMENT_PENDING
+    PAYMENT_PENDING --> PAID: approved
+    PAYMENT_PENDING --> PAYMENT_DECLINED: declined, compensate
+    PAYMENT_PENDING --> PAYMENT_UNKNOWN: timeout, error or crash mid-charge
+    PAYMENT_UNKNOWN --> PAID: reconcile finds APPROVED
+    PAYMENT_UNKNOWN --> PAYMENT_DECLINED: reconcile finds DECLINED, or voids
+    PAID --> ALLOCATED: reserved becomes sold at the held nodes
+    ALLOCATED --> CONFIRMED
+```
+
+### Data model
+```mermaid
+erDiagram
+    LOCATIONS ||--o{ INVENTORY : stocks
+    SKUS ||--o{ INVENTORY : "stocked as"
+    RESERVATIONS ||--|{ RESERVATION_LINES : "holds (sku, node, qty)"
+    RESERVATIONS ||--o| ORDERS : "UNIQUE reservation_id"
+    ORDERS ||--o{ ORDER_EVENTS : "saga log"
+    ORDERS ||--o{ ALLOCATIONS : "sales ledger"
+    LOCATIONS ||--o{ ALLOCATIONS : ships
+    LOCATIONS ||--o{ RESERVATION_LINES : "held at"
+
+    INVENTORY {
+        string sku_id PK
+        string location_id PK
+        int on_hand
+        int reserved "CHECK reserved <= on_hand"
+        int safety_stock "CHECK never reserved into"
+    }
+    RESERVATIONS {
+        uuid id PK
+        string customer_id
+        string status "ACTIVE CONFIRMED CONSUMED RELEASED EXPIRED"
+        jsonb allocation_plan "why these nodes"
+        timestamptz expires_at "partial index WHERE ACTIVE"
+    }
+    ORDERS {
+        uuid id PK
+        uuid reservation_id UK
+        string status "saga state"
+        string payment_status
+        int payment_attempts "CAS 0 to 1 before charging"
+        string lease_owner
+        timestamptz lease_until
+    }
+    IDEMPOTENCY_KEYS {
+        string scope PK
+        string key PK
+        string request_hash
+        string status "IN_PROGRESS COMPLETED"
+        string owner "fencing token"
+        timestamptz locked_until
+        int response_code
+    }
+```
+`idempotency_keys` stands alone: it stores the exact response of every write (`POST /reservations`, `POST /checkout`, `PUT` stock) so a retry with the same key gets the same bytes back.
+
+### Layers
+| Layer | Where | Responsibility |
+|---|---|---|
+| Frontend | `frontend/src` | `api/client.ts` transport (timeouts, failover with the same Idempotency-Key, request log) · `api/services.ts` one typed function per endpoint · `store/` cart and checkout session · `hooks.ts` loading/polling · `storefront/` and `ops/` pages · `components/` shared UI |
+| REST API | `app/api` | thin handlers, Pydantic request/response schemas, idempotency wrapper on writes, one error envelope `{error, message, details?}` |
+| Services | `app/services` | reservation (conditional row updates), allocation optimiser, checkout saga, idempotency, catalogue/stats reads |
+| Data | `app/db`, `alembic/` | models, repositories, migrations; PostgreSQL is the source of truth |
+| Workers | `app/workers.py` | expiry sweeper and saga recovery on every replica |
+
+The browser only talks to nginx; it never reaches Postgres or service code.
+
+## Web application
+**Storefront** (`/#/shop`): catalogue with live online availability, search and price sort → cart (quantity checks against what is sellable online) → shipping details (customer ID and delivery point, validated like the API) → **Reserve** (shows the reservation ID, a countdown to the server's `expires_at`, what is held at which warehouse/store, the number of shipments and why) → **Place order** → order tracking (status steps, payment status, shipments, event history; polls until the order is final).
+
+* `OUT_OF_STOCK` names the short items; nothing is retried behind the customer's back.
+* A reservation or payment request that gets no answer keeps its Idempotency-Key, so **Retry** can never reserve or charge twice. A changed cart is a new request with a new key.
+* `PAYMENT_UNKNOWN` is shown as "verifying your payment", never as paid; the page follows the reconciler to `CONFIRMED` or `PAYMENT_DECLINED`.
+* A decline shows the real order and reservation state (`PAYMENT_DECLINED`, `RELEASED`) and keeps the cart.
+
+**Operations console** (`/#/ops`): Overview (stock totals, orders / reservations / payments by status, confirmed revenue, replica health) · Inventory (per-node on hand, reserved, safety, online; stock edits behind a confirmation dialog) · Reservations and Orders (filters by status and customer; detail pages with allocation reasoning and the saga log) · Payments (provider ledger, per-order reconciliation, and the mock provider's *test-only* controls to force declines and timeouts) · Concurrency lab (last-unit race, same-key storm, duplicate-checkout storm: real parallel HTTP requests alternated across both replicas, with per-request replica, status, latency, ids, replay flag, stock before/after and a pass/fail verdict).
+
+A routing switch (both replicas / api1 only / api2 only, failover on/off) and a request log let you watch failover and idempotent replays.
+
+| Storefront | Order tracking | Operations |
+|---|---|---|
+| ![Catalogue](docs/screenshots/storefront-catalogue.jpg) | ![Order tracking after a reconciled payment timeout](docs/screenshots/order-tracking.jpg) | ![Operations overview](docs/screenshots/ops-overview.jpg) |
+
+The mock payment provider keeps its ledger **in memory**: after it restarts, older confirmed orders are no longer in its ledger and the Payments page says so.
 
 ## Quick start (Docker)
-Host ports **5433** (Postgres), **8001**, **8002** and **9100** must be free.
+Host ports **8080** (web), **8001**, **8002**, **9100** and **127.0.0.1:5433** (Postgres) must be free.
 ```bash
 docker compose up --build -d
-docker compose ps          # api1, api2, payment-provider, postgres healthy; migrate and seed "Exited (0)"
+docker compose ps          # web, api1, api2, payment-provider, postgres healthy; migrate and seed "Exited (0)"
+open http://localhost:8080 # storefront; operations console at http://localhost:8080/#/ops
 ```
-Startup order (enforced by `depends_on`): Postgres healthy (TCP probe) → `migrate` (`alembic upgrade head`) exits 0 → `seed` exits 0 → `payment-provider` healthy → **api1 on :8001** and **api2 on :8002**, both on the same database.
+If 8080 is taken (macOS ships an Apache that may hold it): `WEB_PORT=8081 docker compose up --build -d`.
+
+Startup order (enforced by `depends_on`): Postgres healthy (TCP probe) → `migrate` (`alembic upgrade head`) exits 0 → `seed` exits 0 → `payment-provider` healthy → **api1 on :8001** and **api2 on :8002**, both on the same database → **web on :8080**.
 
 * Data is kept in the named volume `pgdata`. `docker compose down` keeps it, and the next `up` skips seeding. `docker compose down -v` resets everything.
 * To check invariants after your own traffic, copy the seed baseline out: `docker compose cp seed:/app/harness/out/baseline.json harness/out/`.
@@ -31,20 +227,34 @@ export TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost:5432/inventory_
 .venv/bin/python -m harness.data_generator
 .venv/bin/pytest                         # ~30 s; spawns real replica processes for the crash tests
 ```
+Run the whole thing locally (provider on 19100, replicas on 18101/18102, UI dev server with proxy on 5173):
+```bash
+(cd frontend && npm ci)
+scripts/run_local.sh                     # http://localhost:5173
+```
+Frontend checks:
+```bash
+cd frontend
+npm run typecheck && npm test            # unit, component and flow tests (jsdom, HTTP faked)
+npm run test:e2e                         # live: drives the real replicas through the UI's service layer
+npm run build                            # production bundle in dist/
+```
+`test:e2e` defaults to the `run_local.sh` ports; against Docker: `E2E_API1=http://localhost:8001 E2E_API2=http://localhost:8002 E2E_PAY=http://localhost:9100 npm run test:e2e`.
 
 ## API
-Every write requires an `Idempotency-Key` header. A replay returns the stored status and body (byte-identical) with `Idempotent-Replayed: true`.
+Full contract, with bodies, status codes and idempotency rules: **[docs/API.md](docs/API.md)**. Every write requires an `Idempotency-Key` header. A replay returns the stored status and body (byte-identical) with `Idempotent-Replayed: true`. Every error is `{"error", "message", "details?"}`, including request validation (422 `VALIDATION_ERROR`).
 
 | method | path | result |
 |---|---|---|
-| POST | `/reservations` | 201 reservation (5-min hold) · 409 `OUT_OF_STOCK` · 400 unknown SKU |
-| GET | `/reservations/{id}` | reservation, holds, and `allocation` (why these nodes; greedy baseline for comparison) |
+| POST | `/reservations` | 201 reservation (5-min hold) · 409 `OUT_OF_STOCK` (`details.shortfall`) · 503 `INVENTORY_CONTENDED` (retry, same key) |
+| GET | `/reservations`, `/reservations/{id}` | recent list (`limit`, `customer_id`, `status`); one reservation with holds and `allocation` (why these nodes; greedy baseline) |
 | POST | `/checkout` | 201 `CONFIRMED` · 402 `PAYMENT_DECLINED` · 202 `PAYMENT_UNKNOWN` (being reconciled) · 409 expired/not active |
-| GET | `/orders/{id}` | order status, payment status, shipments |
+| GET | `/orders`, `/orders/{id}` | recent list (`limit`, `customer_id`, `status`); order status, payment status, shipments |
 | GET | `/orders/{id}/events` | the persisted saga log (which replica did each step, and why) |
+| GET | `/skus`, `/locations` | catalogue with stock totals; nodes and coordinates |
 | GET | `/inventory/{sku}` | per-node on_hand, reserved, safety_stock, available, available_online |
-| PUT | `/inventory/{sku}/{location}` | set on_hand / safety_stock (admin) |
-| GET | `/locations` | nodes and coordinates |
+| PUT | `/inventory/{sku}/{location}` | set on_hand / safety_stock (operator) |
+| GET | `/stats`, `/health` | totals by status, confirmed revenue; liveness |
 
 ```bash
 curl -s -X POST localhost:8001/reservations -H 'Idempotency-Key: cart-1' -H 'Content-Type: application/json' \
@@ -83,7 +293,38 @@ export DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5433/invent
 
 Invariants checked for every (SKU, node): **I1** sold + reserved + available = initial (sold comes from the allocations ledger) · **I2** reserved counter = live holds · **I3** online sales never touch safety stock · **I4** nothing negative · **I5** every confirmed order's allocations equal its holds · **I6** approved payments at the provider = confirmed orders, to the cent · **I7** (after settling) no unfinished sagas and 0 reserved.
 
+## Requirements checklist (P1 brief)
+| Requirement | Status | Evidence |
+|---|---|---|
+| **L1** reservation expiry (5 min, no API call) | Done | `test_expiry.py`; reserved stock back to 0 after ~300 s in every crash run |
+| **L1** zero oversell on two replicas, no global lock | Done | conditional `UPDATE` per `(sku, node)` + CHECK constraints; `test_last_unit_race_*`; mutation check (remove the guard → 3 tests fail) |
+| **L1** saga compensation on decline | Done | `test_decline_releases_reservation_and_restores_stock`; storefront decline walkthrough |
+| **L1** idempotency on every write | Done | `POST /reservations`, `POST /checkout`, `PUT /inventory/…` all require `Idempotency-Key`; `test_idempotency.py` |
+| **L2** payment timeout → unknown → reconcile | Done | `PAYMENT_UNKNOWN` + status / void reconciler; `test_checkout_saga.py`, `test_payment_responses.py` |
+| **L2** allocation beats greedy | Done | split rate 7.5% vs greedy 92.3% (1,000 orders); brute-force optimality tests |
+| **L2** `kill -9` recovery, nothing leaked | Done | leases + `SKIP LOCKED` recovery; `test_crash_recovery.py`; Docker SIGKILL run |
+| **L3** allocation explanation API | Done | every reservation returns `allocation` (chosen nodes, why, `greedy_baseline`, `search_complete`); shown in the UI |
+| **L3** hot-SKU sharded counters with measured gain | **Not done** | contention is bounded retries then `503 INVENTORY_CONTENDED`; first item under "With another week" |
+| DoD: 5,000 checkouts, invariants hold | Done | `harness/out/full_run_ttl300.log`, `audit_crash_run.log`, `docker_crash_run.log`: I1–I7 PASS |
+| DoD: 500 replayed keys | Done | 0 mismatches, 0 new orders / reservations |
+| DoD: kill a replica mid-run, reserved = 0 within 6 min | Done | 296–301 s after the run |
+| DoD: split rate below greedy | Done | see L2 |
+| Design doc (assumptions, components, data model, consistency, failures, left out) | Done | [DESIGN.md](DESIGN.md) |
+| Tests on the hard core | Done | 88 backend tests (10 required scenarios mapped below), 41 frontend tests, live e2e |
+| `docker compose up` starts everything | Done | migrate → seed → provider → api1/api2 → web |
+| Harness kept separate | Done | `harness/` (not imported by `app/`) |
+
 ## Verified results
+### Full-stack application (storefront, operations console, API additions)
+* **Backend:** 88 pytest tests pass locally, including the new API-contract tests (validation-error envelope, list filters, `payments_by_status`, response schemas, OpenAPI headers) and `tests/test_end_to_end_api.py` (customer → operator over HTTP on two replicas: approve, decline, payment timeout reconciled by the other replica).
+* **Frontend:** typecheck clean; 41 Vitest tests (API client failover / timeout / same-key retries, cart and key handling, loading / error / empty states, catalogue, cart, reserve and checkout flows, order tracking polling); production build 94 kB gzip.
+* **Live end-to-end** (`npm run test:e2e`, the UI's service layer against real replicas, provider and Postgres): 3/3 pass against `scripts/run_local.sh` and against the Docker stack.
+* **Browser walkthrough** (local and Docker): browse / search / sort → cart validation → reserve (single shipment chosen over greedy's two) → forced `TIMEOUT_CHARGED` shown as "verifying" then reconciled to `CONFIRMED` → forced decline shows `PAYMENT_DECLINED` / `RELEASED` with the cart kept → operator sees the orders, revenue and on-hand change → confirmed stock edit → Concurrency lab duplicate-checkout storm PASS (8 checkouts, 1 order, 1 charge).
+* **Failover in Docker:** with `docker compose kill -s SIGKILL api1`, the storefront still loaded, reserved and checked out; the request log shows nginx's 502 from api1 followed by the same Idempotency-Key answered by api2.
+* **Docker:** `WEB_PORT=8081 docker compose up --build -d` (8080 is held by the macOS Apache on the test machine): all services healthy, `seed` skipped on the existing volume, Postgres published on 127.0.0.1 only, OpenAPI lists all 12 paths.
+* `docker compose --profile test run --rm --build tests`: **88 passed** inside the compose network.
+
+### Core system
 Docker (Colima, Docker Engine 29, linux/arm64, macOS host), from a clean `docker compose down -v`:
 * `docker compose up --build -d`: all services come up in order. `migrate` logs `Running upgrade -> 0001`. `seed` loads 205 locations / 50 SKUs / 1,181 sellable units. Both replicas become healthy, reach `payment-provider:9100`, and hold connections to the same database (a reservation made on api1 is read and checked out on api2).
 * Seed-once: re-running `up` and `down` + `up` both log `database already seeded; skipping`, and data survives.
@@ -128,7 +369,10 @@ Without Docker (local Postgres 16 + uvicorn processes):
 * If the payment provider stays unreachable, `PAYMENT_UNKNOWN` orders keep their stock held indefinitely, retried every 2 s without backoff or alerting. This is deliberate: we never assume failure.
 * Waiting idempotency retries poll the database while occupying a request thread, for up to 10 s each.
 * If a reservation's holds ever disagreed with the `reserved` counter (only possible through a bug or manual SQL), `release` would raise. The sweeper batch containing it would then fail on every tick and block the reservations behind it.
-* No auth, no refunds/cancellation, no idempotency-key cleanup, Euclidean distance.
+* No auth, no refunds/cancellation, no idempotency-key cleanup, Euclidean distance. The operations console (including stock edits and the mock provider's test controls) is open to anyone who can reach the web container.
+* The `customer_id` / `status` list filters are not indexed: fine for this data size, a migration away from large tables.
+* A customer can't cancel a reservation early (no API for it); an abandoned hold lapses at its 5-minute expiry.
+* The UI keeps the cart and the in-progress checkout (including pending Idempotency-Keys) in the browser's localStorage, per device.
 * Clients must poll `GET /orders/{id}` after a 202 `PAYMENT_UNKNOWN`. There is no webhook.
 
 ## With another week
@@ -136,4 +380,4 @@ Without Docker (local Postgres 16 + uvicorn processes):
 2. Re-optimise at checkout if a strictly better plan exists (swap holds in one transaction).
 3. Outbox table + relay to publish order events; metrics (saga age, reconcile backlog, retry rate).
 4. Heartbeated leases; idempotency-key TTL and archival.
-5. Nginx/Envoy in front of the replicas with health-based routing.
+5. Health-checked load balancing in nginx (today nginx routes by path and the client does the failover).

@@ -1,9 +1,10 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { api, newKey, pay, type ApiResult } from "../api";
+import { newKey, type ApiResult } from "../api/client";
+import { checkout, createReservation, forceNextOutcomes, getLedger, getSkuInventory } from "../api/services";
 import { Badge, Button, Card, Empty, HttpBadge } from "../components/ui";
 import { useData } from "../data";
 import { shortId } from "../format";
-import type { ApiError, Ledger, Order, Replica, Reservation, SkuInventory } from "../types";
+import type { ApiError, Order, Replica, Reservation } from "../types";
 
 interface Shot {
   i: number;
@@ -14,7 +15,7 @@ interface Shot {
 const replicaFor = (i: number): Replica => (i % 2 === 0 ? "api1" : "api2");
 
 async function availableOnline(sku: string): Promise<number> {
-  const r = await api<SkuInventory>("GET", `/inventory/${sku}`, { quiet: true });
+  const r = await getSkuInventory(sku, { quiet: true });
   return r.ok ? r.body.totals.available_online : NaN;
 }
 
@@ -76,7 +77,7 @@ function LastUnitRace() {
     const before = await availableOnline(sku);
     const shots = await Promise.all(Array.from({ length: n }, async (_, i) => {
       const body = { customer_id: `racer-${i + 1}`, ship_to: { x: 500, y: 500 }, lines: [{ sku_id: sku, qty: 1 }] };
-      const result = await api<unknown>("POST", "/reservations", { body, key: newKey("race"), replica: replicaFor(i) });
+      const result: ApiResult<unknown> = await createReservation(body, newKey("race"), { replica: replicaFor(i) });
       return { i, sentTo: replicaFor(i), result };
     }));
     const after = await availableOnline(sku);
@@ -128,7 +129,7 @@ function SameKeyStorm() {
     const key = newKey("storm");
     const body = { customer_id: "storm", ship_to: { x: 300, y: 700 }, lines: [{ sku_id: sku, qty: 1 }] };
     const shots = await Promise.all(Array.from({ length: n }, async (_, i) => ({
-      i, sentTo: replicaFor(i), result: await api<unknown>("POST", "/reservations", { body, key, replica: replicaFor(i) }),
+      i, sentTo: replicaFor(i), result: (await createReservation(body, key, { replica: replicaFor(i) })) as ApiResult<unknown>,
     })));
     const after = await availableOnline(sku);
     setRun({ before, after, shots, key });
@@ -169,34 +170,36 @@ function CheckoutStorm() {
   const [sku, setSku] = useState("");
   const [n, setN] = useState(8);
   const [busy, setBusy] = useState(false);
-  const [run, setRun] = useState<{ reservation: string; shots: Shot[]; charges: number; error?: string } | null>(null);
+  const [run, setRun] = useState<{ reservation: string; shots: Shot[]; charges: number; before: number; after: number;
+    error?: string } | null>(null);
 
   const go = async () => {
     setBusy(true);
-    const res = await api<Reservation | ApiError>("POST", "/reservations", {
-      body: { customer_id: "dup-checkout", ship_to: { x: 600, y: 300 }, lines: [{ sku_id: sku, qty: 1 }] },
-      key: newKey("dupres"),
-    });
+    const before = await availableOnline(sku);
+    const res = await createReservation(
+      { customer_id: "dup-checkout", ship_to: { x: 600, y: 300 }, lines: [{ sku_id: sku, qty: 1 }] }, newKey("dupres"));
     if (!res.ok) {
-      setRun({ reservation: "", shots: [], charges: 0, error: (res.body as ApiError).error });
+      setRun({ reservation: "", shots: [], charges: 0, before, after: before, error: res.body.error });
       setBusy(false);
       return;
     }
-    const rid = (res.body as Reservation).reservation_id;
-    await pay("POST", "/_control", { force: ["APPROVE"] });
+    const rid = res.body.reservation_id;
+    await forceNextOutcomes(["APPROVE"]);
     const shots = await Promise.all(Array.from({ length: n }, async (_, i) => ({
       i, sentTo: replicaFor(i),
-      result: await api<unknown>("POST", "/checkout", { body: { reservation_id: rid }, key: newKey("dupchk"), replica: replicaFor(i) }),
+      result: (await checkout(rid, newKey("dupchk"), { replica: replicaFor(i) })) as ApiResult<unknown>,
     })));
-    const ledger = (await pay<Ledger>("GET", "/_ledger", undefined, true)).body ?? {};
-    const orderIds = new Set(shots.map((s) => (s.result.body as Order)?.order_id).filter(Boolean));
+    const lr = await getLedger();
+    const ledger = lr.ok ? lr.body : {};
+    const orderIds = new Set(shots.map((s) => (s.result.raw as Order | null)?.order_id).filter(Boolean));
     const charges = [...orderIds].filter((id) => ledger[id as string]).length;
-    setRun({ reservation: rid, shots, charges });
+    const after = await availableOnline(sku);
+    setRun({ reservation: rid, shots, charges, before, after });
     refreshSkus();
     setBusy(false);
   };
 
-  const orderIds = new Set(run?.shots.map((s) => (s.result.body as Order)?.order_id).filter(Boolean));
+  const orderIds = new Set(run?.shots.map((s) => (s.result.raw as Order | null)?.order_id).filter(Boolean));
 
   return (
     <Card title="3 · Duplicate checkouts of one cart">
@@ -211,12 +214,12 @@ function CheckoutStorm() {
       {run?.error && <div className="alert alert-bad">Could not reserve: {run.error}</div>}
       {run && !run.error && (
         <>
-          <Verdict pass={orderIds.size === 1 && run.charges === 1}>
+          <Verdict pass={orderIds.size === 1 && run.charges === 1 && run.before - run.after === 1}>
             reservation <span className="mono">{shortId(run.reservation)}</span> · {orderIds.size} distinct order(s) ·
-            {" "}{run.charges} charge(s) at the provider
+            {" "}{run.charges} charge(s) at the provider · stock {run.before} → {run.after}
           </Verdict>
           <Shots shots={run.shots} idOf={(b) => (b as Order)?.order_id} />
-          {orderIds.size === 1 && <a href={`#/orders/${[...orderIds][0]}`}>open the order →</a>}
+          {orderIds.size === 1 && <a href={`#/ops/orders/${[...orderIds][0]}`}>open the order →</a>}
         </>
       )}
     </Card>

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { clearLog, useClientState } from "../api";
+import { clearLog, useClientState } from "../api/client";
 import { HttpBadge } from "./ui";
 
 /** Every call the UI made: which replica it targeted, which one answered,

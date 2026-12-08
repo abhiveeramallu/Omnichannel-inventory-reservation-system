@@ -9,12 +9,38 @@ import json
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 
-from app.api.schemas import CheckoutRequest, ReservationRequest, StockUpdate
+from app.api.schemas import (
+    CheckoutRequest,
+    ErrorBody,
+    Health,
+    InventoryRow,
+    LocationOut,
+    OrderEventOut,
+    OrderOut,
+    OrderSummary,
+    ReservationOut,
+    ReservationRequest,
+    ReservationSummary,
+    SkuInventory,
+    SkuSummary,
+    Stats,
+    StockUpdate,
+)
 from app.container import Container
 from app.errors import IdempotencyKeyMissing, NotFound
 from app.services import catalog_service, inventory_service
 
 router = APIRouter()
+
+IDEMPOTENCY_KEY_DOC = (
+    "Required on every write (1-128 chars). Reusing a key with the same body replays the "
+    "stored response (header Idempotent-Replayed: true); with a different body -> 422."
+)
+_E = {"model": ErrorBody}
+
+
+def _errors(*codes: int) -> dict:
+    return {c: _E for c in codes}
 
 
 def _c(request: Request) -> Container:
@@ -40,61 +66,77 @@ def _respond(result) -> JSONResponse:
     return CanonicalJSONResponse(status_code=result.status_code, content=result.body, headers=headers)
 
 
-@router.get("/health")
+@router.get("/health", response_model=Health, tags=["system"])
 def health(request: Request):
     return {"status": "ok", "replica": _c(request).settings.replica_id}
 
 
 # ------------------------------------------------------------------ operator views (read-only)
 
-@router.get("/skus")
+@router.get("/skus", response_model=list[SkuSummary], tags=["catalogue"])
 def get_skus(request: Request):
     """Catalogue with stock totals across all nodes."""
     with _c(request).session_factory() as s:
         return catalog_service.list_skus(s)
 
 
-@router.get("/stats")
+@router.get("/stats", response_model=Stats, tags=["operations"])
 def get_stats(request: Request):
     """Stock totals and order/reservation counts by status."""
     with _c(request).session_factory() as s:
         return catalog_service.stats(s)
 
 
-@router.get("/reservations")
-def list_reservations(request: Request, limit: int = Query(default=50, ge=1, le=200)):
+@router.get("/reservations", response_model=list[ReservationSummary], tags=["reservations"],
+            responses=_errors(422))
+def list_reservations(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    customer_id: str | None = Query(default=None, min_length=1, max_length=64),
+    status: str | None = Query(default=None, min_length=1, max_length=16),
+):
+    """Most recent first; optionally only one customer's and/or one status."""
     with _c(request).session_factory() as s:
-        return catalog_service.recent_reservations(s, limit)
+        return catalog_service.recent_reservations(s, limit, customer_id, status)
 
 
-@router.get("/orders")
-def list_orders(request: Request, limit: int = Query(default=50, ge=1, le=200)):
+@router.get("/orders", response_model=list[OrderSummary], tags=["orders"], responses=_errors(422))
+def list_orders(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    customer_id: str | None = Query(default=None, min_length=1, max_length=64),
+    status: str | None = Query(default=None, min_length=1, max_length=32),
+):
+    """Most recent first; optionally only one customer's and/or one status."""
     with _c(request).session_factory() as s:
-        return catalog_service.recent_orders(s, limit)
+        return catalog_service.recent_orders(s, limit, customer_id, status)
 
 
 # ------------------------------------------------------------------ inventory
 
-@router.get("/locations")
+@router.get("/locations", response_model=list[LocationOut], tags=["catalogue"])
 def get_locations(request: Request):
     with _c(request).session_factory() as s:
         return inventory_service.list_locations(s)
 
 
-@router.get("/inventory/{sku_id}")
+@router.get("/inventory/{sku_id}", response_model=SkuInventory, tags=["inventory"], responses=_errors(404))
 def get_inventory(sku_id: str, request: Request):
     with _c(request).session_factory() as s:
         return inventory_service.get_sku_inventory(s, sku_id)
 
 
-@router.put("/inventory/{sku_id}/{location_id}")
+@router.put("/inventory/{sku_id}/{location_id}", tags=["inventory"],
+            responses={200: {"model": InventoryRow}, **_errors(400, 404, 409, 422)})
 def put_inventory(
     sku_id: str,
     location_id: str,
     body: StockUpdate,
     request: Request,
-    idempotency_key: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, description=IDEMPOTENCY_KEY_DOC),
 ):
+    """Operator: set absolute on-hand and safety stock for one SKU at one node.
+    409 INVENTORY_CONFLICT if the new level would undercut units already reserved."""
     c = _c(request)
     # Longer than the id columns: cannot exist (and would overflow the idempotency scope column).
     if len(sku_id) > 32 or len(location_id) > 16:
@@ -115,10 +157,16 @@ def put_inventory(
 
 # ------------------------------------------------------------------ reservations
 
-@router.post("/reservations")
+@router.post("/reservations", status_code=201, tags=["reservations"],
+             responses={201: {"model": ReservationOut}, **_errors(400, 409, 422, 503)})
 def create_reservation(
-    body: ReservationRequest, request: Request, idempotency_key: str | None = Header(default=None)
+    body: ReservationRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, description=IDEMPOTENCY_KEY_DOC),
 ):
+    """Hold every line of the cart for RESERVATION_TTL_SECONDS (300 s), all-or-nothing.
+    409 OUT_OF_STOCK (details.shortfall) if any line cannot be met; 503
+    INVENTORY_CONTENDED (not cached, safe to retry with the same key)."""
     c = _c(request)
 
     def op(session):
@@ -139,7 +187,8 @@ def create_reservation(
     return _respond(result)
 
 
-@router.get("/reservations/{reservation_id}")
+@router.get("/reservations/{reservation_id}", response_model=ReservationOut, tags=["reservations"],
+            responses=_errors(404, 422))
 def get_reservation(reservation_id: uuid.UUID, request: Request):
     c = _c(request)
     with c.session_factory() as s:
@@ -148,13 +197,19 @@ def get_reservation(reservation_id: uuid.UUID, request: Request):
 
 # ------------------------------------------------------------------ checkout / orders
 
-@router.post("/checkout")
+@router.post("/checkout", status_code=201, tags=["orders"],
+             responses={201: {"model": OrderOut, "description": "CONFIRMED"},
+                        202: {"model": OrderOut, "description": "Accepted, not finished (e.g. PAYMENT_UNKNOWN); poll GET /orders/{id}"},
+                        402: {"model": OrderOut, "description": "PAYMENT_DECLINED; holds released"},
+                        **_errors(400, 404, 409, 422)})
 def checkout(
     body: CheckoutRequest,
     request: Request,
-    idempotency_key: str | None = Header(default=None),
-    x_fault_inject: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, description=IDEMPOTENCY_KEY_DOC),
+    x_fault_inject: str | None = Header(default=None, include_in_schema=False),
 ):
+    """Run the checkout saga for an ACTIVE reservation. One order per reservation:
+    a second checkout (any key) returns the same order."""
     c = _c(request)
     fault = x_fault_inject if c.settings.fault_injection_enabled else None
 
@@ -171,12 +226,13 @@ def checkout(
     return _respond(result)
 
 
-@router.get("/orders/{order_id}")
+@router.get("/orders/{order_id}", response_model=OrderOut, tags=["orders"], responses=_errors(404, 422))
 def get_order(order_id: uuid.UUID, request: Request):
     return _c(request).checkout.get_order(order_id)
 
 
-@router.get("/orders/{order_id}/events")
+@router.get("/orders/{order_id}/events", response_model=list[OrderEventOut], tags=["orders"],
+            responses=_errors(404, 422))
 def get_order_events(order_id: uuid.UUID, request: Request):
     """The persisted saga log: every transition, which replica made it, and why."""
     c = _c(request)

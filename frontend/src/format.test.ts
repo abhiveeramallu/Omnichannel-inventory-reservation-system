@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isUnreachable, otherReplica, pickReplica } from "./api";
+import { isUnreachable, otherReplica, pickReplica } from "./api/client";
 import { ago, money, remaining, shortId } from "./format";
 
 describe("format", () => {

@@ -1,27 +1,39 @@
 import { Fragment, useMemo, useState } from "react";
-import { api, newKey } from "../api";
+import { isUnreachable, newKey } from "../api/client";
+import { getSkuInventory, setStock } from "../api/services";
 import { NetworkMap, type MapHighlight } from "../components/NetworkMap";
-import { Button, Card, Empty, ErrorBox, HttpBadge, Stat } from "../components/ui";
+import { Button, Card, ConfirmDialog, Empty, ErrorBox, HttpBadge, KV, PageState, Stat } from "../components/ui";
 import { useData } from "../data";
 import { int, money } from "../format";
-import { go, usePoll } from "../hooks";
+import { go, useApi } from "../hooks";
 import type { ApiError, InventoryRow, SkuInventory } from "../types";
 
+/** Edit one node's stock. Saving asks for confirmation; the write carries an
+ * Idempotency-Key that is kept for retries until the server gives an answer. */
 function StockEditor({ sku, row, locationId, onSaved }: {
   sku: string; row?: InventoryRow; locationId: string; onSaved: () => void;
 }) {
   const [onHand, setOnHand] = useState(row?.on_hand ?? 0);
   const [safety, setSafety] = useState(row?.safety_stock ?? 0);
+  const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ status: number; body: unknown } | null>(null);
+  const [pending, setPending] = useState<{ key: string; on_hand: number; safety_stock: number } | null>(null);
+  const [result, setResult] = useState<{ status: number; body: InventoryRow | ApiError; replayed: boolean } | null>(null);
+
+  const valid = Number.isInteger(onHand) && onHand >= 0 && Number.isInteger(safety) && safety >= 0;
+  const unchanged = row !== undefined && row.on_hand === onHand && row.safety_stock === safety;
 
   const save = async () => {
     setBusy(true);
-    const r = await api<InventoryRow | ApiError>("PUT", `/inventory/${sku}/${locationId}`, {
-      body: { on_hand: onHand, safety_stock: safety }, key: newKey("stock"),
-    });
-    setResult({ status: r.status, body: r.body });
+    const body = { on_hand: onHand, safety_stock: safety };
+    // Same values as an unanswered attempt -> same key (a retry); otherwise a new change.
+    const key = pending && pending.on_hand === onHand && pending.safety_stock === safety ? pending.key : newKey("stock");
+    setPending({ key, ...body });
+    const r = await setStock(sku, locationId, body, key);
     setBusy(false);
+    setConfirming(false);
+    setResult({ status: r.status, body: r.body, replayed: r.replayed });
+    if (!isUnreachable(r.status)) setPending(null);
     if (r.ok) onSaved();
   };
 
@@ -29,20 +41,36 @@ function StockEditor({ sku, row, locationId, onSaved }: {
     <div className="editor">
       <label>On hand <input type="number" min={0} value={onHand} onChange={(e) => setOnHand(Number(e.target.value))} /></label>
       <label>Safety stock <input type="number" min={0} value={safety} onChange={(e) => setSafety(Number(e.target.value))} /></label>
-      <Button onClick={save} busy={busy}>Save</Button>
-      {result && (result.status < 300
-        ? <span className="good-text"><HttpBadge status={result.status} /> saved</span>
+      <Button onClick={() => setConfirming(true)} disabled={!valid || unchanged}>{pending ? "Retry save" : "Save…"}</Button>
+      {!valid && <span className="bad-text small">Whole numbers ≥ 0 only.</span>}
+      {result && (result.status >= 200 && result.status < 300
+        ? <span className="good-text"><HttpBadge status={result.status} /> saved{result.replayed ? " (replayed)" : ""}</span>
         : <ErrorBox status={result.status} body={result.body} />)}
+      {confirming && (
+        <ConfirmDialog title="Confirm stock change" confirmLabel="Apply change" busy={busy}
+          onCancel={() => setConfirming(false)} onConfirm={save}>
+          <KV items={[
+            ["SKU", <span className="mono">{sku}</span>],
+            ["Node", locationId],
+            ["On hand", <>{row ? row.on_hand : "—"} → <strong>{onHand}</strong></>],
+            ["Safety stock", <>{row ? row.safety_stock : "—"} → <strong>{safety}</strong></>],
+            ["Reserved now", row ? row.reserved : 0],
+            ["Online after", <strong>{Math.max(0, onHand - (row?.reserved ?? 0) - safety)}</strong>],
+          ]} />
+          <p className="muted small">Sets absolute values (PUT /inventory/{sku}/{locationId}). Rejected with 409
+            INVENTORY_CONFLICT if it would undercut units already reserved.</p>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
 
 function SkuDetail({ sku }: { sku: string }) {
   const { locations, refreshSkus } = useData();
-  const inv = usePoll(async () => api<SkuInventory | ApiError>("GET", `/inventory/${sku}`, { quiet: true }), 3000, [sku]);
+  const inv = useApi(() => getSkuInventory(sku, { quiet: true }), [sku], { pollMs: 3000 });
   const [editing, setEditing] = useState<string | null>(null);
   const [newLoc, setNewLoc] = useState("");
-  const data = inv.data?.ok ? (inv.data.body as SkuInventory) : null;
+  const data: SkuInventory | null = inv.data;
 
   const highlights = useMemo(() => {
     const h: Record<string, MapHighlight[]> = {};
@@ -55,8 +83,7 @@ function SkuDetail({ sku }: { sku: string }) {
     return h;
   }, [data]);
 
-  if (inv.data && !inv.data.ok) return <ErrorBox status={inv.data.status} body={inv.data.body} />;
-  if (!data) return <Empty>Loading…</Empty>;
+  if (!data) return <PageState data={null} loading={inv.loading} error={inv.error} onRetry={inv.refresh}>{() => null}</PageState>;
   const saved = () => { inv.refresh(); refreshSkus(); };
   const stocked = new Set(data.locations.map((l) => l.location_id));
 
@@ -118,7 +145,7 @@ function SkuDetail({ sku }: { sku: string }) {
 }
 
 export function InventoryPage({ sku }: { sku?: string }) {
-  const { skus } = useData();
+  const { skus, loaded } = useData();
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<"sku" | "low">("sku");
   const rows = skus
@@ -128,11 +155,11 @@ export function InventoryPage({ sku }: { sku?: string }) {
   return (
     <div className="stack">
       <div className="page-head">
-        <h1>{sku ? <><a href="#/inventory">Inventory</a> / {sku}</> : "Inventory"}</h1>
+        <h1>{sku ? <><a href="#/ops/inventory">Inventory</a> / {sku}</> : "Inventory"}</h1>
         {!sku && <p className="muted">Online availability = on hand − reserved − safety stock. Safety stock is kept for
           in-store shoppers and is never sold online.</p>}
       </div>
-      {sku ? <SkuDetail sku={sku} /> : (
+      {sku ? <SkuDetail sku={sku} /> : !loaded ? <Empty>Loading catalogue…</Empty> : (
         <Card title={`${skus.length} SKUs`} actions={
           <div className="row">
             <input placeholder="Search SKUs" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -146,7 +173,7 @@ export function InventoryPage({ sku }: { sku?: string }) {
               <th className="num">Reserved</th><th className="num">Available online</th><th className="num">Nodes</th></tr></thead>
             <tbody>
               {rows.map((s) => (
-                <tr key={s.sku_id} onClick={() => go(`inventory/${s.sku_id}`)}>
+                <tr key={s.sku_id} onClick={() => go(`ops/inventory/${s.sku_id}`)}>
                   <td className="mono">{s.sku_id}</td>
                   <td>{s.name}</td>
                   <td className="num">{money(s.price_cents)}</td>

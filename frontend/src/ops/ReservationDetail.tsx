@@ -1,19 +1,9 @@
-import { useState } from "react";
-import { api, newKey, pay } from "../api";
 import { useData } from "../data";
 import { km, money, remaining } from "../format";
-import { go, useNow } from "../hooks";
-import type { ApiError, Order, PaymentOutcome, Reservation } from "../types";
-import { NetworkMap, type MapHighlight } from "./NetworkMap";
-import { Badge, Button, Card, Copy, ErrorBox, KV } from "./ui";
-
-export const OUTCOMES: { value: "" | PaymentOutcome; label: string }[] = [
-  { value: "", label: "Provider default (80% approve · 15% decline · 5% timeout)" },
-  { value: "APPROVE", label: "Force: approve" },
-  { value: "DECLINE", label: "Force: decline" },
-  { value: "TIMEOUT_CHARGED", label: "Force: timeout — card WAS charged" },
-  { value: "TIMEOUT_LOST", label: "Force: timeout — request lost (never charged)" },
-];
+import { useNow } from "../hooks";
+import type { Reservation } from "../types";
+import { NetworkMap, type MapHighlight } from "../components/NetworkMap";
+import { Badge, Card, Copy, KV } from "../components/ui";
 
 export function allocationHighlights(r: Reservation): Record<string, MapHighlight[]> {
   const h: Record<string, MapHighlight[]> = {};
@@ -27,14 +17,10 @@ export function allocationHighlights(r: Reservation): Record<string, MapHighligh
   return h;
 }
 
-export function ReservationView({ reservation: r, onCheckedOut }: {
-  reservation: Reservation; onCheckedOut?: (o: Order) => void;
-}) {
+/** Operator view of one reservation: holds, allocation reasoning, expiry. Read-only. */
+export function ReservationDetail({ reservation: r }: { reservation: Reservation }) {
   const now = useNow();
-  const { locations, skus, refreshSkus } = useData();
-  const [outcome, setOutcome] = useState<"" | PaymentOutcome>("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<{ status: number; body: ApiError } | null>(null);
+  const { locations, skus } = useData();
 
   const price = (sku: string) => skus.find((s) => s.sku_id === sku)?.price_cents ?? 0;
   const total = r.lines.reduce((sum, l) => sum + l.qty * price(l.sku_id), 0);
@@ -42,32 +28,6 @@ export function ReservationView({ reservation: r, onCheckedOut }: {
   const g = a.greedy_baseline;
   const left = remaining(r.expires_at, now);
   const active = r.status === "ACTIVE";
-
-  const checkout = async () => {
-    setBusy(true);
-    setErr(null);
-    try {
-      if (outcome) {
-        const f = await pay("POST", "/_control", { force: [outcome] });
-        if (!f.ok) {
-          setErr({ status: f.status, body: f.body as ApiError });
-          return;
-        }
-      }
-      const res = await api<Order | ApiError>("POST", "/checkout", {
-        body: { reservation_id: r.reservation_id }, key: newKey("checkout"),
-      });
-      refreshSkus();
-      if ("order_id" in (res.body as Order)) {
-        onCheckedOut?.(res.body as Order);
-        go(`orders/${(res.body as Order).order_id}`);
-      } else {
-        setErr({ status: res.status, body: res.body as ApiError });
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <div className="grid-2">
@@ -86,7 +46,7 @@ export function ReservationView({ reservation: r, onCheckedOut }: {
           <tbody>
             {r.holds.map((h) => (
               <tr key={`${h.sku_id}-${h.location_id}`}>
-                <td><a href={`#/inventory/${h.sku_id}`}>{h.sku_id}</a></td>
+                <td><a href={`#/ops/inventory/${h.sku_id}`}>{h.sku_id}</a></td>
                 <td>{h.location_id}</td>
                 <td className="num">{h.qty}</td>
               </tr>
@@ -117,21 +77,11 @@ export function ReservationView({ reservation: r, onCheckedOut }: {
           <p className="good-text">Saves {g.shipments - a.shipments} split shipment{g.shipments - a.shipments === 1 ? "" : "s"} versus greedy.</p>
         )}
 
-        {active && (
-          <div className="checkout-box">
-            <h3>Checkout</h3>
-            <label htmlFor="outcome">Payment outcome</label>
-            <select id="outcome" value={outcome} onChange={(e) => setOutcome(e.target.value as "" | PaymentOutcome)}>
-              {OUTCOMES.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
-            <Button onClick={checkout} busy={busy}>Check out · {money(total)}</Button>
-          </div>
-        )}
         {!active && (
-          <p className="muted">This reservation is {r.status.toLowerCase()}; it can no longer be checked out
-            {r.status === "CONFIRMED" || r.status === "CONSUMED" ? " again (a repeat checkout returns the same order)" : ""}.</p>
+          <p className="muted">Status {r.status}: {r.status === "CONFIRMED" ? "checkout in progress"
+            : r.status === "CONSUMED" ? "allocated to an order" : r.status === "RELEASED" ? "released after a declined payment"
+              : "expired; its holds were returned to stock"}.</p>
         )}
-        {err && <ErrorBox status={err.status} body={err.body} />}
       </Card>
       <Card title="Allocation on the network">
         <NetworkMap locations={locations} highlights={allocationHighlights(r)} shipTo={r.ship_to} height={460} />
