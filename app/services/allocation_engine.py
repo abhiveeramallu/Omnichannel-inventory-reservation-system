@@ -18,26 +18,31 @@ distances of the nodes used. This is a weighted, multi-unit set-cover variant
    holds it, so we branch on which of those nodes to add. Candidates are tried
    in order of "units of remaining demand covered", then distance, so good
    solutions turn up early and tighten the bound.
-3. Bound. Prune a branch when
-     - its shipment count already exceeds the incumbent's, or
-     - (shipments so far [+1 if demand remains], distance so far) >= incumbent, or
-     - some SKU's remaining demand exceeds the most that the remaining
-       allowed nodes could supply (sum of the top-r capacities for that SKU).
-   Visited node-sets are memoised, so permutations are not re-explored.
-4. Limit. At most `max_expansions` search nodes are expanded (default 20,000).
-   If the budget runs out we return the best plan found so far, and
+3. Bound. For a partial choice, any completion needs at least k_min more
+   nodes, where k_min is the fewest nodes whose largest capacities could cover
+   every SKU's remaining demand (prefix sums of top capacities), and adds at
+   least the distance of the k_min nearest unused nodes. Prune when
+     (shipments so far + k_min, distance so far + those k_min distances) >= incumbent.
+   This prunes uniform networks (e.g. 200 nodes x 1 unit) at the root instead
+   of enumerating node subsets. Visited node-sets are memoised, so
+   permutations are not re-explored.
+4. Limit. At most `max_expansions` search nodes (default 20,000) and at most
+   `max_seconds` of wall-clock time (default 50 ms) are spent. If either runs
+   out we return the best plan found so far (never worse than greedy), and
    `search_complete=False` says it is not proven optimal.
 
 Complexity: worst case O(b^k) expansions, where b = candidate nodes for the
 branching SKU (<= N nodes) and k = incumbent shipment count; each expansion
 costs O(N * L) for N candidate nodes and L order lines. The expansion budget
-caps the total at O(max_expansions * N * L) — about 20,000 * 200 * 3 basic
-steps in the worst case, typically far fewer because good covers are found
-first and k is small.
+caps the search at O(max_expansions * N * L), and `max_seconds` caps its
+wall-clock time regardless of N and L (one expansion of overshoot at most).
+The greedy incumbents are polynomial: O(k * N * L) for greedy set cover.
 """
 from __future__ import annotations
 
 import math
+import time
+from bisect import bisect_left
 from dataclasses import dataclass, field
 
 
@@ -132,11 +137,15 @@ def greedy_set_cover(need: dict[str, int], stock: Stock, dist: dict[str, float])
     return _assign(need, chosen, stock, dist, "greedy_set_cover")
 
 
-def plan(need: dict[str, int], stock: Stock, dist: dict[str, float], max_expansions: int = 20_000) -> AllocationPlan | None:
+def plan(need: dict[str, int], stock: Stock, dist: dict[str, float], max_expansions: int = 20_000,
+         max_seconds: float = 0.05) -> AllocationPlan | None:
     """Best plan by (shipments, distance), or None if total stock cannot cover the order."""
     need = {s: q for s, q in need.items() if q > 0}
     if not need or not _feasible(need, stock):
         return None
+    # Plans report per-node distances rounded to metres; search on the same
+    # numbers so bounds and incumbent keys are directly comparable.
+    dist = {l: round(d, 3) for l, d in dist.items()}
 
     # Capacity of each node per SKU, capped at the demand (extra units never help).
     cap: dict[str, dict[str, int]] = {}
@@ -158,14 +167,16 @@ def plan(need: dict[str, int], stock: Stock, dist: dict[str, float], max_expansi
         for v in caps:
             prefix.append(prefix[-1] + v)
         top_caps[s] = prefix
+    by_dist = sorted(cap, key=lambda l: (dist[l], l))  # for the distance lower bound
 
+    deadline = time.perf_counter() + max_seconds
     expansions = 0
     exhausted = False
     visited: set[frozenset[str]] = set()
 
     def dfs(chosen: list[str], chosen_set: frozenset[str], remaining: dict[str, int], cost: float) -> None:
         nonlocal expansions, exhausted, best_key, best_nodes
-        if expansions >= max_expansions:
+        if expansions >= max_expansions or time.perf_counter() > deadline:
             exhausted = True
             return
         expansions += 1
@@ -177,12 +188,18 @@ def plan(need: dict[str, int], stock: Stock, dist: dict[str, float], max_expansi
                 best_key, best_nodes = key, list(chosen)
             return
 
-        slots = best_key[0] - len(chosen)  # nodes we may still add without losing on shipments
-        if slots <= 0:
+        # Lower bound for every completion of `chosen` (see module docstring, step 3).
+        k_min = max(bisect_left(top_caps[s], remaining[s]) for s in uncovered)
+        if len(chosen) + k_min > best_key[0]:
             return
-        for s in uncovered:
-            prefix = top_caps[s]
-            if remaining[s] > prefix[min(slots, len(prefix) - 1)]:
+        if len(chosen) + k_min == best_key[0]:
+            extra, n = 0.0, 0
+            for l in by_dist:
+                if n == k_min:
+                    break
+                if l not in chosen_set:
+                    extra, n = extra + dist[l], n + 1
+            if round(cost + extra, 3) >= best_key[1]:
                 return
 
         def options(sku: str) -> list[str]:

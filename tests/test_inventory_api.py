@@ -55,3 +55,15 @@ def test_database_rejects_reservation_inside_safety_stock(engine, client):
     with pytest.raises(IntegrityError):
         with engine.begin() as conn:
             conn.execute(text("UPDATE inventory SET on_hand = -1 WHERE sku_id='A' AND location_id='W1'"))
+
+
+def test_overlong_path_ids_are_404_not_500(engine, settings, simulator):
+    """Audit regression: the idempotency scope embeds both path ids and is a
+    varchar(64). An id longer than any real one (sku <= 32, location <= 16)
+    used to overflow it inside the claim INSERT and surface as HTTP 500."""
+    seed(engine, [("W1", 0, 0)], [("A", 1000)], [("A", "W1", 10, 0)])
+    app = create_app(settings, InProcessPaymentProvider(simulator))
+    with TestClient(app, raise_server_exceptions=False) as c:
+        for path in (f"/inventory/{'X' * 60}/W1", f"/inventory/A/{'L' * 60}"):
+            r = c.put(path, json={"on_hand": 1}, headers={"Idempotency-Key": "long-ids"})
+            assert r.status_code == 404 and r.json()["error"] == "NOT_FOUND", (path, r.status_code, r.text)

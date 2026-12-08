@@ -84,3 +84,30 @@ def test_unknown_sku_rejected(engine, c1):
     seed(engine, [("W1", 0, 0)], [("A", 1)], [("A", "W1", 5, 0)])
     code, body = reserve(c1, [("ZZZ", 1)])
     assert code == 400 and body["details"]["skus"] == ["ZZZ"]
+
+
+def test_no_avoidable_round_trips_while_stock_rows_are_locked(engine, c1):
+    """Audit regression. From the first conditional UPDATE until commit, other
+    shoppers of the same SKU queue on those row locks, so that window must only
+    contain the stock UPDATEs and the writes that record the reservation. It
+    used to include a `SELECT now()` round trip (and the baseline greedy run)."""
+    from sqlalchemy import event
+
+    seed(engine, [("W1", 0, 0), ("W2", 5, 0)], [("A", 1), ("B", 1)],
+         [("A", "W1", 5, 0), ("B", "W2", 5, 0)])
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.split()).upper())
+
+    event.listen(c1.engine, "before_cursor_execute", record)
+    try:
+        assert reserve(c1, [("A", 1), ("B", 1)])[0] == 201
+    finally:
+        event.remove(c1.engine, "before_cursor_execute", record)
+
+    first_lock = next(i for i, s in enumerate(statements) if s.startswith("UPDATE INVENTORY"))
+    while_locked = statements[first_lock:]
+    allowed = ("UPDATE INVENTORY", "INSERT INTO RESERVATIONS", "INSERT INTO RESERVATION_LINES",
+               "UPDATE IDEMPOTENCY_KEYS", "RELEASE SAVEPOINT")
+    assert all(s.startswith(allowed) for s in while_locked), [s[:40] for s in while_locked]

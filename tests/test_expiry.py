@@ -106,3 +106,48 @@ def test_confirmed_reservation_is_not_expired_by_sweeper(engine, c1, simulator):
         conn.execute(text("UPDATE reservations SET expires_at = now() - interval '1 hour'"))
     assert ReservationService.expire_due(c1.session_factory) == 0
     assert inventory(engine, "A", "W1")["reserved"] == 3
+
+
+# ---------------------------------------------------------------- audit regressions
+
+def test_checkout_after_sweeper_expiry_reports_expired_not_inactive(engine, c1):
+    """Same situation as above, except the sweeper got there first. The client
+    must see the same error code either way (it used to get
+    RESERVATION_NOT_ACTIVE here, RESERVATION_EXPIRED above)."""
+    seed(engine, [("W1", 0, 0)], [("A", 1000)], [("A", "W1", 10, 0)])
+    _, body = reserve(c1, [("A", 3)])
+    _age(engine, 1)
+    assert ReservationService.expire_due(c1.session_factory) == 1
+    code, err = checkout(c1, body["reservation_id"])
+    assert code == 409 and err["error"] == "RESERVATION_EXPIRED"
+    assert inventory(engine, "A", "W1")["reserved"] == 0
+    assert scalar(engine, "SELECT count(*) FROM orders") == 0
+
+
+def test_checkout_vs_sweeper_race_releases_or_sells_each_hold_exactly_once(engine, replicas):
+    """20 carts, half of them past expiry. 20 checkouts and 20 sweeper ticks on
+    two replicas start at the same instant. Every expired cart must be
+    rejected and released once; every live cart must be sold once."""
+    seed(engine, [("W1", 0, 0)], [("A", 1000)], [("A", "W1", 100, 0)])
+    ids = [reserve(replicas[i % 2], [("A", 2)])[1]["reservation_id"] for i in range(20)]
+    expired = set(ids[1::2])
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE reservations SET expires_at = now() - interval '1 second' "
+                          "WHERE id = ANY(CAST(:ids AS uuid[]))"), {"ids": list(expired)})
+
+    def go(i):
+        c = replicas[i % 2]
+        if i < 20:
+            return ids[i], checkout(c, ids[i])
+        return None, ReservationService.expire_due(c.session_factory, limit=1)
+
+    results = [r for r in race(40, go) if r[0] is not None]
+    for rid, (code, body) in results:
+        if rid in expired:
+            assert code == 409 and body["error"] == "RESERVATION_EXPIRED", body
+        else:
+            assert code == 201 and body["status"] == "CONFIRMED", body
+    assert inventory(engine, "A", "W1") == {"on_hand": 100 - 2 * 10, "reserved": 0, "safety_stock": 0}
+    assert scalar(engine, "SELECT count(*) FROM reservations WHERE status = 'EXPIRED'") == 10
+    assert scalar(engine, "SELECT count(*) FROM reservations WHERE status = 'CONSUMED'") == 10
+    assert scalar(engine, "SELECT count(*) FROM orders") == 10

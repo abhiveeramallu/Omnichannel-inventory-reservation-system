@@ -38,7 +38,7 @@ from app.db import repositories as repo
 from app.db.models import Allocation, Location, Order, OrderEvent, Reservation, ReservationLine, Sku
 from app.errors import NotFound, ReservationExpired, ReservationNotActive
 from app.services.allocation_engine import distance_km
-from app.services.payments.provider import APPROVED, PaymentProvider, PaymentUnknown
+from app.services.payments.provider import APPROVED, KNOWN_STATUSES, PaymentProvider, PaymentUnknown
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +116,8 @@ class CheckoutOrchestrator:
             existing = s.scalar(select(Order.id).where(Order.reservation_id == reservation_id))
             if existing is not None:
                 return existing  # duplicate checkout of the same cart: resume, never a 2nd order
+            if res.status == "EXPIRED":  # the sweeper got there first: same answer as below
+                raise ReservationExpired("reservation expired before checkout", reservation_id=str(reservation_id))
             if res.status != "ACTIVE":
                 raise ReservationNotActive(f"reservation is {res.status}", status=res.status)
 
@@ -167,6 +169,8 @@ class CheckoutOrchestrator:
 
         try:
             result = self._payments.charge(str(order.id), order.amount_cents)
+            if result not in KNOWN_STATUSES:  # only DECLINED/VOIDED prove no money was taken
+                raise PaymentUnknown(f"unrecognised payment status {result!r}")
         except PaymentUnknown as exc:
             self._mark_unknown(order.id, str(exc))
             return
@@ -188,6 +192,8 @@ class CheckoutOrchestrator:
                 # outcome if the charge lands right now, otherwise a tombstone
                 # guarantees a delayed charge request can never succeed later.
                 status = self._payments.void(pid)
+            if status not in KNOWN_STATUSES:
+                raise PaymentUnknown(f"unrecognised payment status {status!r}")
         except PaymentUnknown as exc:
             with self._sf() as s, s.begin():
                 s.execute(

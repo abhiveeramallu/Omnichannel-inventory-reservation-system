@@ -46,6 +46,15 @@ class RunResult:
     elapsed: float = 0.0
 
 
+def _body(raw: bytes) -> dict:
+    """Parsed JSON object, or {} for anything else (a replica's plain-text 500, a proxy page)."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 async def _post(clients, path, body, key, start, result: RunResult) -> Record | None:
     for attempt in range(8):
         client = clients[(start + attempt) % len(clients)]
@@ -55,7 +64,8 @@ async def _post(clients, path, body, key, start, result: RunResult) -> Record | 
             result.failovers += 1  # replica died / refused: same key, other replica
             await asyncio.sleep(0.3 * (attempt + 1))
             continue
-        if r.status_code in (409, 503) and r.json().get("error") in ("IDEMPOTENCY_IN_PROGRESS", "INVENTORY_CONTENDED"):
+        if r.status_code in (409, 503) and _body(r.content).get("error") in ("IDEMPOTENCY_IN_PROGRESS",
+                                                                              "INVENTORY_CONTENDED"):
             await asyncio.sleep(0.5)
             continue
         rec = Record(path, key, body, r.status_code, r.content)
@@ -77,9 +87,9 @@ async def _shopper(i: int, clients, rng: random.Random, abandon_rate: float, sem
         if rec is None:
             result.outcomes["RESERVE_FAILED"] += 1
             return
-        body = json.loads(rec.raw)
+        body = _body(rec.raw)
         if rec.status != 201:
-            result.outcomes[body.get("error", str(rec.status))] += 1
+            result.outcomes[body.get("error") or f"HTTP_{rec.status}"] += 1
             return
         if rng.random() < abandon_rate:
             result.outcomes["ABANDONED_CART"] += 1
@@ -91,8 +101,8 @@ async def _shopper(i: int, clients, rng: random.Random, abandon_rate: float, sem
         if rec is None:
             result.outcomes["CHECKOUT_FAILED"] += 1
             return
-        out = json.loads(rec.raw)
-        result.outcomes[out.get("status") or out.get("error")] += 1
+        out = _body(rec.raw)
+        result.outcomes[out.get("status") or out.get("error") or f"HTTP_{rec.status}"] += 1
 
 
 async def run(replica_urls: list[str], checkouts: int, concurrency: int, abandon_rate: float = 0.05,

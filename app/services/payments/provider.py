@@ -2,8 +2,10 @@
 
 The orchestrator only ever sees three answers to a charge: APPROVED,
 DECLINED/VOIDED (no money taken), or PaymentUnknown. PaymentUnknown covers
-timeouts, connection errors and 5xx responses: in all of them the charge may
-or may not have happened, so the caller must NOT treat it as a failure.
+timeouts, connection errors, any non-2xx response (except 404 on a status
+lookup, which means "never recorded"), an unreadable body and any status
+string we do not recognise: in all of them the charge may or may not have
+happened, so the caller must NOT treat it as a failure.
 """
 from __future__ import annotations
 
@@ -13,8 +15,11 @@ import httpx
 
 from app.services.payments.simulator import APPROVED, DECLINED, VOIDED, PaymentSimulator
 
-__all__ = ["APPROVED", "DECLINED", "VOIDED", "PaymentUnknown", "PaymentProvider",
+__all__ = ["APPROVED", "DECLINED", "VOIDED", "KNOWN_STATUSES", "PaymentUnknown", "PaymentProvider",
            "HttpPaymentProvider", "InProcessPaymentProvider"]
+
+
+KNOWN_STATUSES = frozenset({APPROVED, DECLINED, VOIDED})
 
 
 class PaymentUnknown(Exception):
@@ -40,22 +45,31 @@ class HttpPaymentProvider:
             raise PaymentUnknown(f"provider returned {resp.status_code}")
         return resp
 
+    @staticmethod
+    def _status_of(resp: httpx.Response) -> str:
+        """The payment status in a response, or PaymentUnknown if we can't be sure."""
+        if not resp.is_success:
+            raise PaymentUnknown(f"provider returned {resp.status_code}")
+        try:
+            status = resp.json()["status"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PaymentUnknown(f"unreadable provider response: {exc!r}") from exc
+        if status not in KNOWN_STATUSES:
+            raise PaymentUnknown(f"unrecognised payment status {status!r}")
+        return status
+
     def charge(self, payment_id: str, amount_cents: int) -> str:
         resp = self._call("POST", "/payments", json={"payment_id": payment_id, "amount_cents": amount_cents})
-        resp.raise_for_status()
-        return resp.json()["status"]
+        return self._status_of(resp)
 
     def status(self, payment_id: str) -> str | None:
         resp = self._call("GET", f"/payments/{payment_id}")
         if resp.status_code == 404:
             return None
-        resp.raise_for_status()
-        return resp.json()["status"]
+        return self._status_of(resp)
 
     def void(self, payment_id: str) -> str:
-        resp = self._call("POST", f"/payments/{payment_id}/void")
-        resp.raise_for_status()
-        return resp.json()["status"]
+        return self._status_of(self._call("POST", f"/payments/{payment_id}/void"))
 
 
 class InProcessPaymentProvider:

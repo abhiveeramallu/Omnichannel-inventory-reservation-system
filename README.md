@@ -87,14 +87,14 @@ Invariants checked for every (SKU, node): **I1** sold + reserved + available = i
 Docker (Colima, Docker Engine 29, linux/arm64, macOS host), from a clean `docker compose down -v`:
 * `docker compose up --build -d`: all services come up in order. `migrate` logs `Running upgrade -> 0001`. `seed` loads 205 locations / 50 SKUs / 1,181 sellable units. Both replicas become healthy, reach `payment-provider:9100`, and hold connections to the same database (a reservation made on api1 is read and checked out on api2).
 * Seed-once: re-running `up` and `down` + `up` both log `database already seeded; skipping`, and data survives.
-* `docker compose --profile test run --rm tests`: **48 passed**, three consecutive runs.
+* `docker compose --profile test run --rm tests`: **48 passed**, three consecutive runs (the suite before the engineering audit; the 28 audit regression tests were run locally only, see below).
 * Crash simulation against the stack (`harness/out/docker_crash_run.log`): 5,000 shoppers, `docker compose kill -s SIGKILL api1` at t+4 s, `docker compose start api1` 10 s later. 817 client failovers. 624 confirmed / 139 declined, 624 approved payments matching to the cent. 23 payment timeouts were all reconciled. 8 sagas were finished by the other replica. 500 replayed keys: 0 mismatches, 0 new orders. Reserved stock reached 0 after 296 s. **I1–I7 hold.**
 * Note: `docker compose start api1` also re-runs its dependencies `migrate` and `seed`. Both are idempotent (no-op migration; `--if-empty` seed skip), so data is untouched.
 
 Without Docker (local Postgres 16 + uvicorn processes):
-* **Test suite:** 48 tests passed, including the 10 required scenarios (map below).
+* **Test suite:** 76 tests passed in five consecutive full runs: the 10 required scenarios (map below) plus 28 regression tests from the engineering audit (allocation worst case, provider answers, expiry error code, checkout-vs-sweeper race, saga lease takeover mid-charge, connection-pool starvation, lock-window round trips, overlong path ids, load-generator robustness).
 * **Mutation check:** removing the `available >= qty` guard from the reservation UPDATE makes 3 concurrency tests fail. They do detect oversell.
-* **Allocation benchmark (1,000 orders):** greedy split rate 92.3% vs optimiser 7.5%; average shipments 2.96 → 1.07; never worse than greedy; p99 1.1 ms.
+* **Allocation benchmark (1,000 orders):** greedy split rate 92.3% vs optimiser 7.5%; average shipments 2.96 → 1.07; never worse than greedy; p99 1.0 ms. Worst case for a cart the API accepts (50 lines × qty 100, 200 nodes): ~150 ms, down from 35 s before the audit fix.
 * **Crash simulation, 5,000 shoppers, real 5-minute TTL, replica 1 SIGKILLed at t+4 s and restarted 10 s later** (`harness/out/full_run_ttl300.log`):
   * 586 confirmed inline, 108 declined, 39 `PAYMENT_UNKNOWN` (all reconciled), 4,229 `OUT_OF_STOCK`, 38 abandoned carts; 516 client failovers after the kill.
   * Final state: 613 confirmed / 120 declined orders; 613 approved payments, matching the confirmed orders to the cent.
@@ -108,20 +108,25 @@ Without Docker (local Postgres 16 + uvicorn processes):
 | 1 | two customers, last unit | `test_reservations.py::test_last_unit_race_across_two_replicas`, `test_crash_recovery.py::test_last_unit_race_over_http_on_two_replicas` |
 | 2 | expiry after 5 min | `test_expiry.py::test_reservation_expires_after_five_minutes_without_api_call` (+ real-clock variant) |
 | 3 | decline + rollback | `test_checkout_saga.py::test_decline_releases_reservation_and_restores_stock` |
-| 4 | timeout + reconciliation | `test_checkout_saga.py::test_timeout_when_card_was_charged…`, `…request_was_lost_voids…`, `…unreachable_provider…` |
+| 4 | timeout + reconciliation | `test_checkout_saga.py::test_timeout_when_card_was_charged…`, `…request_was_lost_voids…`, `…unreachable_provider…`, `test_payment_responses.py` (4xx / unreadable / unknown status ⇒ UNKNOWN, never a decline) |
 | 5 | duplicate checkout | `test_idempotency.py::test_duplicate_checkout_same_key…`, `…different_keys_one_order` |
 | 6 | concurrent same key | `test_idempotency.py::test_concurrent_checkouts_same_key…`, `…reservations_same_key…`, `…stale_owner_is_fenced_off…` |
 | 7 | allocation vs greedy | `test_allocation.py` (worked example, brute-force optimality, harness set strictly better) |
-| 8 | replica crash in checkout | `test_crash_recovery.py::test_replica_killed_mid_saga_is_finished_by_survivor[4 kill points]` |
+| 8 | replica crash in checkout | `test_crash_recovery.py::test_replica_killed_mid_saga_is_finished_by_survivor[4 kill points]`, `test_checkout_saga.py::test_lease_expiry_during_slow_charge_never_double_charges[2 orderings]` |
 | 9 | safety stock | `test_reservations.py::test_safety_stock_forces_other_node`, `…never_consumed_under_concurrency` |
-| 10 | no leaked reservations | `test_crash_recovery.py::test_kill9_during_checkout_burst_leaks_nothing`, `test_expiry.py::test_two_replica_sweepers…` |
+| 10 | no leaked reservations | `test_crash_recovery.py::test_kill9_during_checkout_burst_leaks_nothing`, `test_expiry.py::test_two_replica_sweepers…`, `…checkout_vs_sweeper_race…` |
 
 ## Known limitations
 * Docker was verified with Colima (Docker Engine 29, linux/arm64) on macOS only. Docker Desktop and Linux/amd64 hosts were not tested.
 * Compose builds the same image once per service (6 tags). They share layers, so it costs about 335 MB once, but every `--build` repeats the work.
 * A plan is chosen at reserve time and not re-optimised at checkout.
 * Hot SKUs: contention shows up as retries (bounded, then 503 `INVENTORY_CONTENDED`). No sharded counters.
-* Leases are not heartbeated, so they must be much longer than any single operation (they are: 10 s vs milliseconds).
+* Leases are not heartbeated, so they must be much longer than any single operation (they are: 10 s vs milliseconds). Correctness does not depend on it (a takeover mid-charge is tested), but a takeover wastes a reconcile round.
+* Allocation search is capped at 50 ms. On hard sparse instances (many SKUs, each on a few single-unit nodes) the plan is not proven optimal (`search_complete=false`), though it is never worse than greedy. Because the cap is wall-clock time, how far the search gets depends on CPU load.
+* The saga recovery worker claims up to 20 orders and drives them one by one. If a batch takes longer than the lease, the other replica may also pick up the tail of the batch. This is safe because steps are status-guarded and charges are CAS-guarded, but the work is duplicated.
+* If the payment provider stays unreachable, `PAYMENT_UNKNOWN` orders keep their stock held indefinitely, retried every 2 s without backoff or alerting. This is deliberate: we never assume failure.
+* Waiting idempotency retries poll the database while occupying a request thread, for up to 10 s each.
+* If a reservation's holds ever disagreed with the `reserved` counter (only possible through a bug or manual SQL), `release` would raise. The sweeper batch containing it would then fail on every tick and block the reservations behind it.
 * No auth, no refunds/cancellation, no idempotency-key cleanup, Euclidean distance.
 * Clients must poll `GET /orders/{id}` after a 202 `PAYMENT_UNKNOWN`. There is no webhook.
 

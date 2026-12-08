@@ -74,12 +74,15 @@ class ReservationService:
             }
             raise OutOfStock("not enough sellable stock", shortfall=short)
 
+        # Everything that does not need the row locks happens before we take them:
+        # from the first UPDATE until commit, other shoppers of these SKUs queue.
+        baseline = allocation_engine.greedy_nearest_per_line(need, stock, dist)
+        db_now = session.scalar(select(func.now()))  # database clock (fixed at txn start): no replica skew
+
         holds = [repo.Hold(sku, loc, qty) for loc, skus in chosen.assignments.items() for sku, qty in skus.items()]
         if repo.try_reserve(session, holds) is not None:
             raise _LostRace()
 
-        baseline = allocation_engine.greedy_nearest_per_line(need, stock, dist)
-        db_now = session.scalar(select(func.now()))  # database clock: no replica clock skew
         reservation = Reservation(
             id=uuid.uuid4(),
             customer_id=customer_id,

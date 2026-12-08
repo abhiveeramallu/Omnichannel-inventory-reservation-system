@@ -17,13 +17,24 @@ from app.workers import BackgroundWorkers
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s")
 
 
+WORKER_THREADS = 2  # reservation-expiry + saga-recovery (app/workers.py)
+
+
+def request_thread_limit(settings: Settings) -> int:
+    """Sync handlers run in a thread pool and each holds at most one pooled DB
+    connection at a time. Keep the pool's last connections for the background
+    workers, so requests blocked on row locks can never starve expiry and saga
+    recovery of connections."""
+    kept = WORKER_THREADS if settings.workers_enabled else 0
+    return max(1, settings.db_pool_size + settings.db_max_overflow - kept)
+
+
 def create_app(settings: Settings | None = None, payments: PaymentProvider | None = None) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Sync handlers run in a thread pool; size it to roughly the DB pool.
-        anyio.to_thread.current_default_thread_limiter().total_tokens = settings.db_pool_size + settings.db_max_overflow
+        anyio.to_thread.current_default_thread_limiter().total_tokens = request_thread_limit(settings)
         container = Container.build(settings, payments)
         app.state.container = container
         workers = BackgroundWorkers(container)

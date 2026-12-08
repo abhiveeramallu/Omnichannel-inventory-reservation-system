@@ -1,7 +1,12 @@
 """Phase 4: checkout saga with the three payment outcomes, and reconciliation."""
 from __future__ import annotations
 
+import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 
 from app.services.payments.provider import PaymentUnknown
 from tests.conftest import inventory, scalar, seed
@@ -115,3 +120,53 @@ def test_money_matches_orders(engine, c1, simulator):
     approved = {k: v["amount_cents"] for k, v in simulator.ledger().items() if v["status"] == "APPROVED"}
     assert confirmed == approved and len(confirmed) == 3
     assert scalar(engine, "SELECT sum(reserved) FROM inventory") == 0
+
+
+# ---------------------------------------------------------------- audit: ownership / fencing
+
+@pytest.mark.parametrize("landed", [False, True], ids=["request-still-in-flight", "charged-answer-slow"])
+def test_lease_expiry_during_slow_charge_never_double_charges(engine, replicas, simulator, landed):
+    """The inline driver's charge call hangs past its 2 s saga lease, so the
+    other replica's recovery worker takes the order over while the call is in
+    flight. The steps carry no owner check; safety must come from the status
+    guards, the payment_attempts CAS and the provider's void tombstone:
+    exactly one charge request, one provider record, one outcome."""
+    c1, c2 = replicas
+    _world(engine)
+    _, res = reserve(c1, [("A", 1)])
+    provider, real_charge = c1.payments, c1.payments.charge
+    gate, calls = threading.Event(), []
+
+    def slow_charge(pid, amount):
+        calls.append(pid)
+        if landed:  # the bank charged the card; only the answer is late
+            out = real_charge(pid, amount)
+            gate.wait(10)
+            return out
+        gate.wait(10)  # the request itself has not reached the bank yet
+        return real_charge(pid, amount)
+
+    provider.charge = slow_charge
+    try:
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            inline = ex.submit(checkout, c1, res["reservation_id"])
+            time.sleep(2.3)  # lease (2 s) runs out while the call hangs
+            assert c2.checkout.recover_once() == 1  # replica 2 takes over and reconciles
+            gate.set()
+            code, order = inline.result(timeout=15)
+    finally:
+        del provider.charge
+
+    assert len(calls) == 1  # recovery never sends a second charge
+    ledger = simulator.ledger()
+    assert list(ledger) == [order["order_id"]]
+    events = Counter(_events(engine, order["order_id"]))
+    assert all(n == 1 for n in events.values()), events  # every transition happened once
+    if landed:
+        assert code == 201 and order["status"] == "CONFIRMED"
+        assert ledger[order["order_id"]]["status"] == "APPROVED"
+        assert inventory(engine, "A", "W1") == {"on_hand": 9, "reserved": 0, "safety_stock": 0}
+    else:
+        assert code == 402 and order["status"] == "PAYMENT_DECLINED"
+        assert ledger[order["order_id"]]["status"] == "VOIDED"  # late request hit the tombstone
+        assert inventory(engine, "A", "W1") == {"on_hand": 10, "reserved": 0, "safety_stock": 0}

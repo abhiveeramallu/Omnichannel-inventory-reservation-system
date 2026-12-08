@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.schemas import CheckoutRequest, ReservationRequest, StockUpdate
 from app.container import Container
-from app.errors import IdempotencyKeyMissing
+from app.errors import IdempotencyKeyMissing, NotFound
 from app.services import inventory_service
 
 router = APIRouter()
@@ -68,6 +68,9 @@ def put_inventory(
     idempotency_key: str | None = Header(default=None),
 ):
     c = _c(request)
+    # Longer than the id columns: cannot exist (and would overflow the idempotency scope column).
+    if len(sku_id) > 32 or len(location_id) > 16:
+        raise NotFound(f"unknown sku/location {sku_id[:40]}/{location_id[:40]}")
 
     def op(session):
         return 200, inventory_service.set_stock(session, sku_id, location_id, body.on_hand, body.safety_stock)

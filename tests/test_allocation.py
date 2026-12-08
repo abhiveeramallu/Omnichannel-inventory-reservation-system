@@ -105,3 +105,67 @@ def test_reservation_uses_optimizer_and_explains_choice(engine, c1):
     why = body["allocation"]
     assert why["shipments"] == 1 and why["greedy_baseline"]["shipments"] == 2
     assert why["nodes"] == [{"location_id": "W2", "distance_km": 40.0, "skus": {"A": 1, "B": 1, "C": 1}}]
+
+
+# ---------------------------------------------------------------- audit regressions
+
+def _uniform_network(n_nodes: int, skus: list[str], units: int, seed: int = 1):
+    """Every node holds `units` of every SKU: the optimum is 'the nearest k
+    nodes', but a weak bound makes the search enumerate node subsets."""
+    rng = random.Random(seed)
+    stock = {f"L{i:03d}": {s: units for s in skus} for i in range(n_nodes)}
+    dist = {l: round(rng.uniform(1, 1000), 3) for l in stock}
+    return stock, dist
+
+
+def test_uniform_network_is_proved_optimal_without_enumerating_subsets():
+    """200 nodes x 1 unit, need 10: before the fix this burned the full 20,000
+    expansion budget (~4.5 s CPU) without proving anything."""
+    stock, dist = _uniform_network(200, ["A"], 1)
+    p = ae.plan({"A": 10}, stock, dist)
+    nearest10 = sorted(dist, key=lambda l: (dist[l], l))[:10]
+    assert p.search_complete and set(p.assignments) == set(nearest10)
+    assert p.expansions < 100
+
+
+def test_adversarial_carts_are_time_bounded_and_never_worse_than_greedy():
+    """Carts inside the API limits (<=50 lines, qty<=100). Before the fix the
+    worst of these took ~35 s of CPU inside an open DB transaction."""
+    import time
+
+    skus50 = [f"S{j:02d}" for j in range(50)]
+    rng = random.Random(7)
+    sparse = {f"L{i:03d}": {s: 1 for s in rng.sample(skus50, 5)} for i in range(200)}
+    sparse_dist = {l: round(rng.uniform(1, 1000), 3) for l in sparse}
+    cases = [
+        ({"A": 30}, *_uniform_network(200, ["A"], 1)),
+        ({s: 100 for s in skus50}, *_uniform_network(200, skus50, 1)),
+        ({s: 1 for s in skus50}, sparse, sparse_dist),
+        ({s: 2 for s in skus50}, sparse, sparse_dist),
+    ]
+    for need, stock, dist in cases:
+        t0 = time.perf_counter()
+        p = ae.plan(need, stock, dist)
+        elapsed = time.perf_counter() - t0
+        g = ae.greedy_nearest_per_line(need, stock, dist)
+        assert elapsed < 0.5, f"plan took {elapsed:.2f}s for {len(need)} lines"
+        assert _valid(p, need, stock) and p.key <= g.key
+
+
+def test_matches_brute_force_optimum_on_larger_random_instances():
+    """Cross-check the (stronger) bounds against exhaustive search on bigger
+    instances than the 8-node test: up to 11 nodes, 5 SKUs, multi-unit."""
+    rng = random.Random(23)
+    for _ in range(150):
+        skus = [f"s{i}" for i in range(rng.randint(1, 5))]
+        stock = {f"n{j}": {s: rng.randint(1, 4) for s in skus if rng.random() < 0.6}
+                 for j in range(rng.randint(3, 11))}
+        dist = {l: round(rng.uniform(1, 100), 1) for l in stock}
+        need = {s: rng.randint(1, 5) for s in skus}
+        expected = _brute_force(need, stock, dist)
+        got = ae.plan(need, stock, dist)
+        if expected is None:
+            assert got is None
+            continue
+        assert got.search_complete and _valid(got, need, stock)
+        assert got.key == expected, (need, stock, dist)
