@@ -3,3 +3,4 @@ __pycache__/
 .pytest_cache/
 *.log
 harness/out/baseline.json
+harness/out/local/

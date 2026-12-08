@@ -3,3 +3,4 @@
 .pytest_cache
 harness/out
 *.log
+frontend/

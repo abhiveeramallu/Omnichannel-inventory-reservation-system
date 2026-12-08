@@ -1,0 +1,36 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "payments-local",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": ["PAYMENT_TIMEOUT_DELAY=3", ".venv/bin/uvicorn", "harness.mock_payment_provider:app", "--port", "19100"],
+      "port": 19100
+    },
+    {
+      "name": "api1-local",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": ["REPLICA_ID=api1", "PAYMENT_PROVIDER_URL=http://localhost:19100", "SAGA_LEASE_SECONDS=10",
+                      "WORKER_INTERVAL_SECONDS=0.5", ".venv/bin/uvicorn", "app.main:app", "--port", "18101"],
+      "port": 18101
+    },
+    {
+      "name": "api2-local",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": ["REPLICA_ID=api2", "PAYMENT_PROVIDER_URL=http://localhost:19100", "SAGA_LEASE_SECONDS=10",
+                      "WORKER_INTERVAL_SECONDS=0.5", ".venv/bin/uvicorn", "app.main:app", "--port", "18102"],
+      "port": 18102
+    },
+    {
+      "name": "ui-local",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": ["API1_URL=http://localhost:18101", "API2_URL=http://localhost:18102", "PAY_URL=http://localhost:19100",
+                      "npm", "--prefix", "frontend", "run", "dev"],
+      "port": 5173
+    },
+    {
+      "name": "ui-docker",
+      "url": "http://localhost:8080"
+    }
+  ]
+}

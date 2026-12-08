@@ -9,6 +9,7 @@ queries after a crash or timeout.
                               caller genuinely never gets the answer.
     GET  /payments/{id}       -> {status} | 404 (never recorded)
     POST /payments/{id}/void  -> {status}: existing outcome, or VOIDED tombstone
+    GET  /_control            current rates and the queue of forced outcomes
     POST /_control            {approve_rate, decline_rate} or {force: [...]} or {reset: true}
     GET  /_ledger             every recorded payment (for the invariant checker)
 
@@ -69,15 +70,30 @@ def void(payment_id: str):
     return {"payment_id": payment_id, "status": sim.void(payment_id)}
 
 
+def _settings() -> dict:
+    return {"approve_rate": sim.approve_rate, "decline_rate": sim.decline_rate, "forced": sim.forced(),
+            "timeout_delay_seconds": TIMEOUT_DELAY}
+
+
+@app.get("/_control")
+def control_state():
+    return _settings()
+
+
 @app.post("/_control")
 def control(body: ControlIn):
     if body.reset:
         sim.reset()
     if body.approve_rate is not None and body.decline_rate is not None:
+        if not (0 <= body.approve_rate and 0 <= body.decline_rate and body.approve_rate + body.decline_rate <= 1):
+            raise HTTPException(422, "rates must be >= 0 and sum to <= 1")
         sim.configure(body.approve_rate, body.decline_rate)
     if body.force:
-        sim.force(*body.force)
-    return {"approve_rate": sim.approve_rate, "decline_rate": sim.decline_rate}
+        try:
+            sim.force(*body.force)
+        except ValueError as exc:
+            raise HTTPException(422, f"unknown outcome {exc}") from exc
+    return _settings()
 
 
 @app.get("/_ledger")

@@ -101,6 +101,7 @@ Without Docker (local Postgres 16 + uvicorn processes):
   * 500 replayed idempotency keys: 0 mismatches, 0 new orders, 0 new reservations.
   * Reserved stock reached 0 after 301 s, without any API call. I1–I7 all hold; no safety stock consumed.
   * Latency under this overload (200 concurrent clients, one replica dead for 10 s): reserve p50 551 ms / p95 4.0 s. It's a correctness harness, not a tuned benchmark.
+* **Same crash simulation re-run after the audit fixes** (`harness/out/audit_crash_run.log`): 600 confirmed inline, 97 declined, 33 `PAYMENT_UNKNOWN`, 4,225 `OUT_OF_STOCK`, 45 abandoned; 508 failovers. Final state: 614 confirmed / 116 declined orders, 614 approved payments; 500 replayed keys with 0 mismatches; reserved stock 0 after 300 s. **PASS: I1–I7 hold.**
 
 ### Required scenarios → tests
 | # | scenario | test |

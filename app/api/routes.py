@@ -6,13 +6,13 @@ import uuid
 
 import json
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.api.schemas import CheckoutRequest, ReservationRequest, StockUpdate
 from app.container import Container
 from app.errors import IdempotencyKeyMissing, NotFound
-from app.services import inventory_service
+from app.services import catalog_service, inventory_service
 
 router = APIRouter()
 
@@ -43,6 +43,34 @@ def _respond(result) -> JSONResponse:
 @router.get("/health")
 def health(request: Request):
     return {"status": "ok", "replica": _c(request).settings.replica_id}
+
+
+# ------------------------------------------------------------------ operator views (read-only)
+
+@router.get("/skus")
+def get_skus(request: Request):
+    """Catalogue with stock totals across all nodes."""
+    with _c(request).session_factory() as s:
+        return catalog_service.list_skus(s)
+
+
+@router.get("/stats")
+def get_stats(request: Request):
+    """Stock totals and order/reservation counts by status."""
+    with _c(request).session_factory() as s:
+        return catalog_service.stats(s)
+
+
+@router.get("/reservations")
+def list_reservations(request: Request, limit: int = Query(default=50, ge=1, le=200)):
+    with _c(request).session_factory() as s:
+        return catalog_service.recent_reservations(s, limit)
+
+
+@router.get("/orders")
+def list_orders(request: Request, limit: int = Query(default=50, ge=1, le=200)):
+    with _c(request).session_factory() as s:
+        return catalog_service.recent_orders(s, limit)
 
 
 # ------------------------------------------------------------------ inventory

@@ -47,6 +47,13 @@ def create_app(settings: Settings | None = None, payments: PaymentProvider | Non
     app = FastAPI(title="Omnichannel Inventory Reservation", lifespan=lifespan)
     app.include_router(router)
 
+    @app.middleware("http")
+    async def replica_header(request: Request, call_next):
+        # Lets clients (and the UI) see which replica answered.
+        response = await call_next(request)
+        response.headers["X-Replica-Id"] = settings.replica_id
+        return response
+
     @app.exception_handler(DomainError)
     async def domain_error(_: Request, exc: DomainError):
         headers = {"Retry-After": "1"} if isinstance(exc, IdempotencyInProgress) else None

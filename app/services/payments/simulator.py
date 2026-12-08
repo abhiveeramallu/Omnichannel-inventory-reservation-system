@@ -53,6 +53,11 @@ class PaymentSimulator:
             self.approve_rate, self.decline_rate = approve_rate, decline_rate
             self._forced.clear()
 
+    def forced(self) -> list[str]:
+        """Outcomes still queued by force(), next first."""
+        with self._lock:
+            return list(self._forced)
+
     def _roll(self) -> str:
         if self._forced:
             return self._forced.popleft()
