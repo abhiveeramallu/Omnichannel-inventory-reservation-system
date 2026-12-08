@@ -52,11 +52,16 @@ export function OrderTrackingPage({ id }: { id: string }) {
         <a href="#/shop/orders" className="small">← My orders</a>
         <h1>Order tracking</h1>
       </div>
-      <PageState data={order.data} loading={order.loading} error={order.error} onRetry={order.refresh}
+      {!order.data && order.error && (order.error.status === 404 || order.error.status === 422) ? (
+        <div className="alert alert-bad" role="alert">
+          <div className="alert-title"><strong>We couldn't find that order</strong></div>
+          <div>Check the link, or look it up under <a href="#/shop/orders">My orders</a>.</div>
+        </div>
+      ) : <PageState data={order.data} loading={order.loading} error={order.error} onRetry={order.refresh}
         loadingText="Loading your order…">
         {(o) => <OrderBody o={o} done={done} events={events.data} lines={reservation.data?.lines}
           holds={reservation.data?.holds} reservationStatus={reservation.data?.status} />}
-      </PageState>
+      </PageState>}
     </div>
   );
 }

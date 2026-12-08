@@ -47,9 +47,29 @@ describe("order tracking", () => {
     expect(polls()).toBe(before); // terminal: no more polling
   }, 15_000);
 
-  it("shows an error for an unknown order", async () => {
+  it("shows a not-found message for an unknown order", async () => {
     fakeBackend({ [`GET /orders/${OID}`]: () => ({ status: 404, body: { error: "NOT_FOUND", message: "order not found" } }) });
     render(<StaticDataProvider skus={SKUS}><OrderTrackingPage id={OID} /></StaticDataProvider>);
-    expect((await screen.findByRole("alert")).textContent).toContain("NOT_FOUND");
+    expect((await screen.findByRole("alert")).textContent).toContain("We couldn't find that order");
+  });
+
+  it("still shows the real error, with retry, when the server fails", async () => {
+    fakeBackend({ [`GET /orders/${OID}`]: () => ({ status: 503, body: { error: "INVENTORY_CONTENDED", message: "busy" } }) });
+    render(<StaticDataProvider skus={SKUS}><OrderTrackingPage id={OID} /></StaticDataProvider>);
+    expect((await screen.findByRole("alert")).textContent).toContain("INVENTORY_CONTENDED");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+});
+
+describe("order tracking, unknown order", () => {
+  it("tells the customer the order was not found instead of showing a raw API error", async () => {
+    fakeBackend({
+      "GET /orders/nope": () => ({ status: 422, body: { error: "VALIDATION_ERROR", message: "path.order_id: Input should be a valid UUID" } }),
+      "GET /orders/nope/events": () => ({ status: 422, body: { error: "VALIDATION_ERROR", message: "x" } }),
+    });
+    render(<StaticDataProvider skus={SKUS} locations={LOCATIONS}><OrderTrackingPage id="nope" /></StaticDataProvider>);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("We couldn't find that order"));
+    expect(screen.queryByText(/VALIDATION_ERROR/)).toBeNull();
+    expect(screen.getByRole("link", { name: "My orders" })).toBeTruthy();
   });
 });

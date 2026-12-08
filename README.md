@@ -310,14 +310,14 @@ Invariants checked for every (SKU, node): **I1** sold + reserved + available = i
 | DoD: kill a replica mid-run, reserved = 0 within 6 min | Done | 296–301 s after the run |
 | DoD: split rate below greedy | Done | see L2 |
 | Design doc (assumptions, components, data model, consistency, failures, left out) | Done | [DESIGN.md](DESIGN.md) |
-| Tests on the hard core | Done | 88 backend tests (10 required scenarios mapped below), 41 frontend tests, live e2e |
+| Tests on the hard core | Done | 88 backend tests (10 required scenarios mapped below), 45 frontend tests, live e2e |
 | `docker compose up` starts everything | Done | migrate → seed → provider → api1/api2 → web |
 | Harness kept separate | Done | `harness/` (not imported by `app/`) |
 
 ## Verified results
 ### Full-stack application (storefront, operations console, API additions)
 * **Backend:** 88 pytest tests pass locally, including the new API-contract tests (validation-error envelope, list filters, `payments_by_status`, response schemas, OpenAPI headers) and `tests/test_end_to_end_api.py` (customer → operator over HTTP on two replicas: approve, decline, payment timeout reconciled by the other replica).
-* **Frontend:** typecheck clean; 41 Vitest tests (API client failover / timeout / same-key retries, cart and key handling, loading / error / empty states, catalogue, cart, reserve and checkout flows, order tracking polling); production build 94 kB gzip.
+* **Frontend:** typecheck clean; 45 Vitest tests (navigation across every route, API client failover / timeout / same-key retries, cart and key handling, loading / error / empty states, catalogue, cart, reserve and checkout flows, order tracking polling); production build 94 kB gzip.
 * **Live end-to-end** (`npm run test:e2e`, the UI's service layer against real replicas, provider and Postgres): 3/3 pass against `scripts/run_local.sh` and against the Docker stack.
 * **Browser walkthrough** (local and Docker): browse / search / sort → cart validation → reserve (single shipment chosen over greedy's two) → forced `TIMEOUT_CHARGED` shown as "verifying" then reconciled to `CONFIRMED` → forced decline shows `PAYMENT_DECLINED` / `RELEASED` with the cart kept → operator sees the orders, revenue and on-hand change → confirmed stock edit → Concurrency lab duplicate-checkout storm PASS (8 checkouts, 1 order, 1 charge).
 * **Failover in Docker:** with `docker compose kill -s SIGKILL api1`, the storefront still loaded, reserved and checked out; the request log shows nginx's 502 from api1 followed by the same Idempotency-Key answered by api2.
